@@ -63,35 +63,37 @@ class HistoryPaginationProgressTest {
         "id" to JSONValue.Str("turn"), "items" to JSONValue.Arr(listOf(JSONValue.Obj(mapOf("id" to JSONValue.Str(item))))),
     ))))
 
-    @Test fun reconnectGapWalksItsOwnNewerCursorAndStopsAtCachedTail() = runTest {
-        val requested = mutableListOf<JSONValue>()
-        val merged = mutableListOf<Set<Pair<String, String>>>()
-        walkRecentHistoryGap(JSONValue.Str("gap-1"), "turn" to "cached", {},
-            fetch = { cursor ->
-                requested += cursor
-                if (cursor == JSONValue.Str("gap-1")) gapPage("gap-2", "missing") else gapPage("older-cache", "cached")
-            }, merge = { merged += it.itemKeys })
-        assertEquals(listOf<JSONValue>(JSONValue.Str("gap-1"), JSONValue.Str("gap-2")), requested)
-        assertEquals(listOf(setOf("turn" to "missing"), setOf("turn" to "cached")), merged)
+    @Test fun manualGapRetainsTheOlderBoundaryAndStopsAtCachedTail() {
+        val state = ThreadHistoryPaginationState(olderCursor = JSONValue.Str("oldest"),
+            recentGapCursor = JSONValue.Str("gap-1"), recentGapTail = "turn" to "cached", recentGapAnchor = "latest")
+        val next = historyPaginationAfterGap(state, gapPage("gap-2", "missing"), "missing")
+        assertEquals(JSONValue.Str("oldest"), next.olderCursor)
+        assertEquals(JSONValue.Str("gap-2"), next.recentGapCursor)
+        assertEquals("missing", next.recentGapAnchor)
+        val done = historyPaginationAfterGap(next, gapPage("older-cache", "cached"), "cached")
+        assertNull(done.recentGapCursor)
+        assertEquals(JSONValue.Str("oldest"), done.olderCursor)
+        assertTrue(done.canLoadOlder)
     }
 
-    @Test fun supersededGapResponseCannotMergeAndRpcFailuresAreNotRetried() = runTest {
-        var current = true
-        var merged = false
-        assertFailsWith<CancellationException> {
-            walkRecentHistoryGap(JSONValue.Str("gap"), "turn" to "cached",
-                requireCurrent = { if (!current) throw CancellationException("superseded") },
-                fetch = { current = false; gapPage(null, "late") }, merge = { merged = true })
-        }
-        assertFalse(merged)
-        val failure = java.io.IOException("original RPC transport cause")
-        var calls = 0
-        val actual = assertFailsWith<java.io.IOException> {
-            walkRecentHistoryGap(JSONValue.Str("gap"), "turn" to "cached", {},
-                fetch = { calls++; throw failure }, merge = { merged = true })
-        }
-        assertSame(failure, actual)
-        assertEquals(1, calls)
-        assertFalse(merged)
+    @Test fun gapRemainsLoadableEvenWhenPreviouslyCachedHistoryReachedStart() {
+        val state = ThreadHistoryPaginationState(hasAuthoritativeLocalHistoryStart = true,
+            recentGapCursor = JSONValue.Str("gap"), recentGapTail = "turn" to "cached")
+        assertTrue(state.canLoadOlder)
+        assertFalse(historyPaginationAfterGap(state, gapPage(null, "last"), "last").canLoadOlder)
+    }
+
+    @Test fun evictedBoundaryIsRebuiltAndManualGapDoesNotReplayConsumedPages() {
+        val invalidated = ThreadHistoryPaginationState(requiresHistoryReload = true)
+        assertTrue(invalidated.canLoadOlder)
+        val recent = historyPaginationAfterPage(invalidated, page("gap"), "turn", "new", true, 2)
+        assertFalse(recent.requiresHistoryReload)
+        val gap = recent.copy(recentGapCursor = JSONValue.Str("gap"), recentGapTail = "turn" to "cached", recentGapOwnsBoundary = true)
+        val next = historyPaginationAfterGap(gap, gapPage("gap-2", "missing"), "missing")
+        assertEquals(JSONValue.Str("gap-2"), next.olderCursor)
+        val done = historyPaginationAfterGap(next, gapPage("older", "cached"), "cached")
+        assertNull(done.recentGapCursor)
+        assertEquals(JSONValue.Str("older"), done.olderCursor)
+        assertFalse(done.recentGapOwnsBoundary)
     }
 }

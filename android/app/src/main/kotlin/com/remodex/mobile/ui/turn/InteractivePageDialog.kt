@@ -46,7 +46,7 @@ internal fun InteractivePageCard(reference: InteractivePageReference, onOpen: ()
     }
 }
 
-private const val MAX_HTML_BYTES = 8 * 1024 * 1024
+private const val MAX_HTML_BYTES = 100 * 1024 * 1024
 
 @Composable
 internal fun InteractivePageDialog(reference: InteractivePageReference, cwd: String?, onDismiss: () -> Unit) {
@@ -67,8 +67,8 @@ internal fun FileHtmlPreview(reference: InteractivePageReference, cwd: String?, 
             })
         }) { progress ->
             val info = service.info(reference.path, cwd)
-            if (info.byteLength > MAX_HTML_BYTES) throw FileTransferFailure("interactive_page", "page_too_large", "Interactive page exceeds 8 MiB")
-            val output = ByteArrayOutputStream()
+            if (info.byteLength > MAX_HTML_BYTES) throw FileTransferFailure("interactive_page", "page_too_large", "Interactive page exceeds 100 MiB")
+            val output = ByteArrayOutputStream(info.byteLength.toInt())
             progress(0, info.byteLength)
             service.copyTo(info, cwd, output) { progress(it, info.byteLength) }
             val text = try { Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(output.toByteArray())).toString() }
@@ -86,7 +86,7 @@ internal fun InlineHtmlPreview(html: String, onDismiss: () -> Unit) {
         } })
     }) {
         if (html.length > MAX_HTML_BYTES || html.toByteArray(Charsets.UTF_8).size > MAX_HTML_BYTES)
-            throw FileTransferFailure("interactive_page", "page_too_large", "Interactive page exceeds 8 MiB")
+            throw FileTransferFailure("interactive_page", "page_too_large", "Interactive page exceeds 100 MiB")
         html
     }
 }

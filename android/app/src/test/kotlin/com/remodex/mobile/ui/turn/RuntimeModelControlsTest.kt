@@ -6,6 +6,20 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class RuntimeModelControlsTest {
+    @Test fun effortCaptionNeverUsesTheProviderParagraphAsItsName() {
+        val choices = listOf("ultra", "provider-depth").map {
+            com.remodex.mobile.core.model.CodexReasoningEffortOption(it, "A lengthy provider explanation that belongs in help, not in the selection label")
+        }
+        val state = buildRuntimeControlsState(
+            models = listOf(CodexModelOption("model", "model", "Model", "", true, choices, "ultra")),
+            isLoadingModels = false, selectedModelId = "model", selectedReasoningEffort = "ultra",
+            selectedAccessMode = CodexAccessMode.entries.first(), selectedServiceTier = null,
+            loadingLabel = "Loading", modelFallbackLabel = "Model", noModelsLabel = "None", autoLabel = "Auto",
+            normalTierLabel = "Normal", reasoningEffortTitles = ReasoningEffortTitleStrings("Low", "Medium", "High", "Extra high"),
+        )
+        assertEquals("Ultra", state.reasoningEffort.selected.label)
+        assertEquals("Provider-depth", state.reasoningEffort.options.last().label)
+    }
     @Test fun sliderUsesOnlySupportedLevelsAndPreservesUnfamiliarProviderOrder() {
         fun levels(vararg ids: String): List<String> {
             val options = ids.map { TurnComposerRuntimeOption(it, it) }

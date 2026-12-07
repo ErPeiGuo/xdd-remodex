@@ -5,6 +5,10 @@ Android 客户端、Codex 桥接服务、中继及其 APK 更新功能统一在�
 GitHub：[qweznm23/xdd-remodex](https://github.com/qweznm23/xdd-remodex)，公开 Fork。
 来源与基线说明见 [Legal/UPSTREAM.md](Legal/UPSTREAM.md)。
 
+## AI 创建独立开发会话
+
+源码提供可选的 `remodex-ai-tools` MCP 入口，配套暴露项目列表、指定主机和现有目录的独立创建与启动、分叉、发送、状态查询和停止。默认继承调用者明确可核对的模型；独立创建不带旧聊天历史、不创建 worktree、不回落到本机目录。支持本机 Unix 控制套接字和 SSH 远端主机。配置与验收见 [AI 会话工具说明](docs/ai-session-tools.md)。此入口需单独注册给 AI 客户端，不能修改或替换 Codex 内置工具的定义。
+
 ## 首次安装
 
 手机和电脑分别安装一个文件，最新发布包含服务端和 Android 客户端 fix174，两个文件都可从[fix174 发布页](https://github.com/qweznm23/xdd-remodex/releases/tag/v0.1.7-ws-fix174)下载。
@@ -122,3 +126,11 @@ Node 依赖可用 `npm --prefix phodex-bridge ci --ignore-scripts` 和 `npm --pr
 归档不参与提交；当前维护分支为 `main`，原工作分支也保留。原仓库的浅克隆已补全，可追溯原提交历史。
 原上游地址保留为 `upstream`；`origin` 指向 `qweznm23/xdd-remodex`。推送前核对目标，不向原上游推送。
 本机使用仅授权此仓库的部署密钥，保存在 `.local/secrets/`；SSH 配置仅写入本仓库 Git 配置，不修改全局配置。
+
+### 编辑最近发送的消息
+
+配套客户端和桥接支持在最近一条已确认的用户消息旁点编辑图标，先停止正在进行的回复，点击编辑后将内容带回底部原输入框；修改后使用原发送箭头在同一会话重新发送。编辑时原草稿和待发送附件单独保留，取消或完成后恢复。服务端使用 Codex 原生 `thread/revert` 和 `turn/start`；需要支持分页历史及该接口的 Codex，本机以 0.172.0 验证。提交会替换该轮对话，但不会撤销已经执行的文件改动。服务端再次核对轮次已结束或停止，不会因为点编辑而自动打断电脑端刚启动的回复。原有消息附件保留。
+
+本轮有多条用户输入、待发送队列或电脑端出现更新的消息时，不直接替换。断线或超时后保留修改内容，并用同一操作标识核对发送结果；未确认前不重复提交。原生 API 没有跨客户端的条件式回退事务，校验和回退之间仍存在很短的竞态窗口，编辑提交时避免在另一端同时发送。
+
+编辑操作回执位于主机私有状态目录的 `message-edits/`，权限为目录 0700／文件 0600，不纳入源码。已经确认的回执保留 30 天，在后续操作时清理；未决回执不会自动删除，达到 512 条时明确拒绝新编辑。不要删除未决回执来强制重试，以免重复发送。专项测试入口为 `phodex-bridge/test/message-edit.test.js`、桥接路由集成测试及 Android 的 `EditSentMessageTest`、`RevertedHistoryTest`。

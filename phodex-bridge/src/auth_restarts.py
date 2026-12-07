@@ -57,6 +57,10 @@ class RestartOperations:
     def finish(self, record, status):
         record.update(status=status, finishedAt=self.m.timestamp(time.time()))
         self.save(record)
+        self.api.audit.emit('restart_finished', restartOperationId=record['operationId'],
+                            slot=record.get('profile'), outcome=status,
+                            sourceIdentity=record.get('sourceIdentity'), targetIdentity=record.get('targetIdentity'),
+                            recovery=record.get('recovery'), diagnostic=record.get('failure'))
 
     def interrupted(self, record):
         if record['status'] == 'running' or (record['status'] == 'restart_scheduled' and time.time() >= record['_expires']):
@@ -224,7 +228,9 @@ class RestartOperations:
 
     def runtime_matches(self, auth):
         from auth_runtime import read_runtime_token, token_matches_profile
-        return token_matches_profile(self.api, read_runtime_token(self.api, self.control_socket()), auth)
+        token = read_runtime_token(self.api, self.control_socket())
+        # Keep unknown separate from a positively observed different account.
+        return None if token is None else token_matches_profile(self.api, token, auth)
 
     def schedule(self, profile=None, revision=None, allow_stopped=False, adoption=None, expected_runtime=None):
         records = self.records()
@@ -357,20 +363,40 @@ class RestartOperations:
                 selected, expected = self.api.read(self.m.PROFILES / profile / 'auth.json')
                 if hashlib.sha256(selected).hexdigest() != record['_targetDigest']:
                     raise RestartError('RESTART_SELECTION_CHANGED', 'Target authorization changed after the restart was scheduled')
-                if not self.runtime_matches(prior):
+                matches = self.runtime_matches(prior)
+                record['sourceIdentity'] = {'status': 'matched' if matches is True else 'mismatched' if matches is False else 'unconfirmed'}
+                self.save(record)
+                if matches is False:
                     raise RestartError('RESTART_ACCOUNT_MISMATCH', 'Current authorization differs from the live Codex account')
+                if matches is None:
+                    from auth_runtime import verify_unavailable_switch_source
+                    record['sourceIdentity'] = verify_unavailable_switch_source(self.api, self.control_socket(), prior)
+                    self.save(record)
+                    if self.owner(record['_allowStopped']) != verb:
+                        raise RestartError('RESTART_RUNTIME_MISMATCH', 'Codex ownership changed while verifying the authorization source')
+                    if self.api.owned and self.api.owned.call('child/identity', {}) != record.get('_bridgeChild'):
+                        raise RestartError('RESTART_RUNTIME_MISMATCH', 'The bridge-owned Codex changed while verifying the authorization source')
+                    listener = unit or mac_unit
+                    if listener:
+                        observed = self.direct()
+                        if any(observed.get(key) != value for key, value in listener.items()):
+                            raise RestartError('RESTART_RUNTIME_MISMATCH', 'The service listener changed while verifying the authorization source')
+                    if direct_key and self.direct().get('key') != direct_key:
+                        raise RestartError('RESTART_RUNTIME_MISMATCH', 'The direct listener changed while verifying the authorization source')
+                if self.auth_path.read_bytes() != before or (self.m.PROFILES / profile / 'auth.json').read_bytes() != selected:
+                    raise RestartError('RESTART_SELECTION_CHANGED', 'Authorization changed while verifying the runtime account')
                 self.phase(record, 'switch_write')
                 for number in self.m.registered_profiles():
                     path = self.m.PROFILES / number / 'auth.json'
                     if self.m.identity(self.api.read(path)[1]) == self.m.identity(prior):
-                        self.m.sync_active_snapshot(path, before, prior)
+                        self.api.audit.sync(path, before, prior)
                 self.m.atomic(snapshot, before)
                 record['_hasRollbackSnapshot'] = True
                 self.save(record)
                 if self.auth_path.read_bytes() != before or (self.m.PROFILES / profile / 'auth.json').read_bytes() != selected:
                     raise RestartError('RESTART_SELECTION_CHANGED', 'Authorization changed immediately before the switch')
                 target = selected
-                self.m.atomic(self.auth_path, target)
+                self.api.audit.commit(self.auth_path, target, 'switch_install', str(self.m.PROFILES / profile / 'auth.json'))
             record.update(attempt=1, command=verb)
             if adoption:
                 self.phase(record, 'handover_stop')
@@ -410,7 +436,12 @@ class RestartOperations:
                 raise RestartError('RESTART_RUNTIME_MISMATCH', 'Codex did not confirm daemon management after restart')
             if (direct_key and owner != 'direct') or (unit and (owner != 'systemd' or self.direct().get('unit') != unit['unit'])) or (adoption and owner != 'restart'):
                 raise RestartError('RESTART_RUNTIME_MISMATCH', 'The expected manager did not take ownership')
-            if not self.runtime_matches(expected) or self.m.identity(self.api.read(self.auth_path)[1]) != self.m.identity(expected):
+            matches = self.runtime_matches(expected)
+            record['targetIdentity'] = {'status': 'matched' if matches is True else 'mismatched' if matches is False else 'unconfirmed'}
+            self.save(record)
+            if matches is None:
+                raise RestartError('RESTART_ACCOUNT_UNCONFIRMED', 'Codex restarted but did not expose the selected account identity; authorization is not confirmed')
+            if not matches or self.m.identity(self.api.read(self.auth_path)[1]) != self.m.identity(expected):
                 raise RestartError('RESTART_ACCOUNT_MISMATCH', 'Connected Codex did not confirm the expected authorization')
             self.finish(record, 'ready')
         except Exception as error:
@@ -428,7 +459,7 @@ class RestartOperations:
                             outcome = 'recovered'
                             record['recovery'] = {'status': 'runtime_confirmed'}
                         elif self.runtime_matches(prior) and self.auth_path.read_bytes() == target:
-                            self.m.atomic(self.auth_path, before)
+                            self.api.audit.commit(self.auth_path, before, 'switch_rollback', str(snapshot))
                             record['recovery'] = {'status': 'rolled_back'}
                 except Exception as secondary:
                     self.api.stage = 'restart_recovery'
@@ -453,3 +484,5 @@ class RestartOperations:
     def phase(self, record, stage):
         self.api.stage = record['stage'] = stage
         self.save(record)
+        self.api.audit.emit('restart_stage', restartOperationId=record['operationId'],
+                            slot=record.get('profile'), outcome=record['status'])

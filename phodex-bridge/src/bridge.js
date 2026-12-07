@@ -110,6 +110,7 @@ const MAX_ENDPOINT_REPLY_PLAINTEXT_BYTES = 11 * 1024 * 1024;
 const BRIDGE_MANAGED_REQUEST_ID_PREFIX = "bridge-managed-";
 const phoneProfileMethods = new Set([
   "account/profiles/reset-card",
+  "account/profiles/refresh-history",
   "account/profiles/list", "account/profiles/status", "account/profiles/check",
   "account/profiles/import", "account/profiles/export", "account/profiles/query",
   "account/profiles/rename", "account/profiles/remove",
@@ -768,10 +769,24 @@ function startBridge({
     process.exit(1);
   }
   const runtimeKey = createHash("sha256").update(config.codexEndpoint || resolveCodexHome()).digest("hex");
+  const phoneServiceCatalog = require("./ai-session-catalog").createPhoneCatalogStore(
+    path.join(resolveRemodexStateDir(), "ai-service-catalog.json"), deviceState.macDeviceId, config.codexEndpoint || null,
+  );
+  function resetPhoneServiceCatalog(phoneId = null) {
+    try { if (phoneId) phoneServiceCatalog.begin(phoneId); else phoneServiceCatalog.disconnect(); }
+    catch (error) { console.error("[remodex] phone catalog reset", require("./ai-session-rpc").diagnostic(error)); }
+  }
+  resetPhoneServiceCatalog();
   const queueReceipts = require("./queue-receipts").createQueueReceipts(
     path.join(resolveRemodexStateDir(), "queue-receipts", runtimeKey), sendCodexRequest,
     async input => config.codexEndpoint && !config.codexEndpoint.startsWith("ws+unix:")
       ? (await inlineUploadedTurnImages({ method: "turn/start", params: { input } })).params.input : input,
+  );
+  const messageEditor = require("./message-edit").createMessageEditor(
+    path.join(resolveRemodexStateDir(), "message-edits", runtimeKey),
+    (method, params) => sendCodexRequest(method, params, {timeoutMs: 60_000}),
+    async input => config.codexEndpoint && !config.codexEndpoint.startsWith("ws+unix:")
+      ? (await inlineUploadedTurnImages({method: "turn/start", params: {input}})).params.input : input,
   );
   const composerPredictions = createComposerPredictor(
     (method, params, timeoutMs) => sendCodexRequest(method, params, { timeoutMs }),
@@ -964,6 +979,7 @@ function startBridge({
       sendRelayRegistrationUpdate(nextDeviceState);
     },
     onSecureSessionReady(session) {
+      resetPhoneServiceCatalog(session.phoneDeviceId);
       androidNativeHistory = false;
       activityStore.resetSubscriber();
       activePhoneSummary = buildActivePhoneSummary(session, deviceState);
@@ -1240,6 +1256,7 @@ function startBridge({
   }
 
   function prepareBridgeShutdown() {
+    resetPhoneServiceCatalog();
     isShuttingDown = true;
     signalTransportStarted();
     settlePhoneInitialize(new Error("Codex transport stopped during initialization"));
@@ -1397,6 +1414,7 @@ function startBridge({
 
     nextSocket.on("close", (code) => {
       if (socket === nextSocket) {
+        resetPhoneServiceCatalog();
         clearRelayWatchdog();
       }
       logConnectionStatus("disconnected");
@@ -1513,6 +1531,20 @@ function startBridge({
   function handleApplicationMessage(rawMessage) {
     rawMessage = normalizePhoneRuntimeRequest(rawMessage);
     const parsedMessage = parseBridgeMessage(rawMessage);
+    if (parsedMessage?.method === "remodex/aiSessions/catalog/clear") {
+      resetPhoneServiceCatalog();
+      return;
+    }
+    if (parsedMessage?.method === "remodex/aiSessions/catalog/sync" && parsedMessage.id != null) {
+      try {
+        const result = phoneServiceCatalog.sync(parsedMessage.params);
+        sendApplicationResponse(JSON.stringify({id:parsedMessage.id,result}));
+      } catch (error) {
+        sendApplicationResponse(JSON.stringify({id:parsedMessage.id,error:{code:-32000,message:error.message,
+          data:{stage:parsedMessage.method,diagnostic:require("./ai-session-rpc").diagnostic(error)}}}));
+      }
+      return;
+    }
     // Register history/list response shaping before either runtime can reply.
     rememberForwardedRequestMethod(rawMessage);
     if (rejectDesktopHandoffMutation(parsedMessage)) return;
@@ -1558,6 +1590,15 @@ function startBridge({
           sendApplicationResponse(createJsonRpcErrorResponse(parsedMessage.id, error, "opencode_request_failed"));
         }
       });
+      return;
+    }
+    if (["remodex/message/prepareEdit", "remodex/message/editResend"].includes(parsedMessage?.method) && parsedMessage.id != null) {
+      const action = parsedMessage.method === "remodex/message/prepareEdit" ? messageEditor.prepare : messageEditor.submit;
+      action(parsedMessage.params).then(result => sendApplicationResponse(JSON.stringify({id: parsedMessage.id, result})))
+        .catch(error => sendApplicationResponse(JSON.stringify({id: parsedMessage.id, error: {
+          code: Number.isInteger(error.code) ? error.code : -32000, message: error.message,
+          data: {...error.data, operation: parsedMessage.method, diagnostic: downloadErrorDiagnostic(error)},
+        }})));
       return;
     }
     if (["remodex/queue/add", "remodex/queue/cancelPending"].includes(parsedMessage?.method) && parsedMessage.id != null) {
@@ -2377,9 +2418,16 @@ function startBridge({
       parsed = sanitizedLiveMessage;
       normalizedMessage = JSON.stringify(parsed);
     }
+    if (parsed?.method === "thread/reverted") {
+      const beforeTurnId = messageEditor.revertingTurn(parsed.params?.threadId);
+      if (beforeTurnId) {
+        parsed = {...parsed, params: {...parsed.params, beforeTurnId}};
+        normalizedMessage = JSON.stringify(parsed);
+      }
+    }
     const responseId = parsed?.id;
     if (responseId == null) {
-      if (parsed?.method === "turn/started" || parsed?.method === "turn/completed" || parsed?.method === "turn/failed") {
+      if (parsed?.method === "turn/started" || parsed?.method === "turn/completed" || parsed?.method === "turn/failed" || parsed?.method === "thread/reverted") {
         const params = parsed.params;
         const threadId = threadIdFromRequestParams(params) || params?.turn?.threadId;
         if (!openCodeRuntime.handlesThreadId(threadId)) {

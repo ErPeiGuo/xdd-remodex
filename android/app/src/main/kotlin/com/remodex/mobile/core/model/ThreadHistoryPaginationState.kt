@@ -13,7 +13,12 @@ data class ThreadHistoryPaginationState(
     val olderPageAnchorMessageId: String? = null,
     val waitingForFirstMessage: Boolean = false,
     val lastPageItemKeys: Set<Pair<String, String>> = emptySet(),
+    val recentGapCursor: JSONValue? = null,
+    val recentGapTail: Pair<String, String>? = null,
+    val recentGapAnchor: String? = null,
+    val recentGapOwnsBoundary: Boolean = false,
+    val requiresHistoryReload: Boolean = false,
 ) {
     val canLoadOlder: Boolean
-        get() = olderCursor != null && olderCursor != JSONValue.Null && !hasAuthoritativeLocalHistoryStart
+        get() = requiresHistoryReload || recentGapCursor != null || (olderCursor != null && olderCursor != JSONValue.Null && !hasAuthoritativeLocalHistoryStart)
 }

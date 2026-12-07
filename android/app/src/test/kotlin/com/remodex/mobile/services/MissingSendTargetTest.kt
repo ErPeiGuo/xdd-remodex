@@ -68,6 +68,7 @@ class MissingSendTargetTest {
         service.sessionReady = true
         service.setReplayTestField("_threads", MutableStateFlow(emptyList<CodexThread>()))
         service.setReplayTestField("resumedThreadIds", mutableSetOf<String>())
+        service.setReplayTestField("threadRuntimeSelection", ThreadRuntimeSelection(ThreadModelSelection(null, null)))
         service.setReplayTestField("_selectedAccessMode", MutableStateFlow(CodexAccessMode.onRequest))
         val selection = MutableStateFlow("A")
         service.setReplayTestField("_activeThreadId", selection)

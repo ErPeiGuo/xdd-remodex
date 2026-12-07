@@ -119,11 +119,15 @@ function createComposerPredictor(sendRequest, directory, readConfig = readPredic
   }
 
   function observe(message) {
-    if (message?.id != null || !["turn/started", "turn/completed", "turn/failed"].includes(message?.method)) return;
+    if (message?.id != null || !["turn/started", "turn/completed", "turn/failed", "thread/reverted"].includes(message?.method)) return;
     const params = message.params;
     const threadId = params?.threadId ?? params?.thread_id ?? params?.turn?.threadId;
     const turnId = params?.turn?.id ?? params?.turnId ?? params?.turn_id ?? params?.id;
     if (!threadId) return;
+    if (message.method === "thread/reverted") {
+      for (const job of work) if (job.threadId === threadId) job.superseded = true;
+      return;
+    }
     const status = params?.turn?.status ?? params?.status;
     if (message.method === "turn/started" || message.method === "turn/failed" || (status && status !== "completed")) {
       for (const job of work) {

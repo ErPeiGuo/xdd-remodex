@@ -8,7 +8,7 @@ import sys
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--home', default=str(Path.home() / '.codex'))
-parser.add_argument('action', choices=['status', 'refresh', 'switch', 'restart', 'restart-history'])
+parser.add_argument('action', choices=['status', 'refresh', 'switch', 'restart', 'restart-history', 'credential-history'])
 parser.add_argument('profile', nargs='?')
 parser.add_argument('--force', action='store_true')
 parser.add_argument('--dry-run', action='store_true')
@@ -34,6 +34,8 @@ if args.action == 'status':
     result = request('status')
 elif args.action == 'restart-history':
     result = request('restart-history', control)
+elif args.action == 'credential-history':
+    result = request('credential-history')
 elif args.action == 'restart':
     result = request('restart', control + (['--start-if-stopped'] if args.start_if_stopped else []))
 elif args.action == 'refresh':

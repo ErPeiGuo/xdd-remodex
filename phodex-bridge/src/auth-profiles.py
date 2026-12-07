@@ -18,6 +18,8 @@ import traceback
 import unicodedata
 
 from auth_restarts import DISPLAY_LIMIT, HISTORY_LIMIT, PENDING, RestartOperations
+from auth_refresh_history import RefreshHistory
+from auth_audit import CredentialAudit
 
 
 class ProfileError(RuntimeError):
@@ -40,7 +42,7 @@ def bounded_diagnostic(report, max_bytes=256 * 1024):
     if len(encoded) <= max_bytes:
         return report
     return {**{key: report.get(key) for key in ('operation', 'profile', 'at', 'stage', 'type', 'code')},
-            **{key: report[key] for key in ('errno', 'exitCode', 'timeoutSeconds') if key in report},
+            **{key: report[key] for key in ('errno', 'exitCode', 'timeoutSeconds', 'httpStatuses', 'refreshOperationId') if key in report},
             'rpcCode': (report.get('rpc') or {}).get('code'), 'message': report.get('message', '')[: min(8192, max_bytes // 8)],
             'truncated': True, 'diagnosticPrefix': encoded[: min(96 * 1024, max_bytes * 3 // 8)].decode(errors='replace')}
 
@@ -52,10 +54,27 @@ class Profiles:
         self.m = manager
         self.secrets = set()
         self.stage = 'validate'
+        self.audit = CredentialAudit(self)
+        self.refresh_history = RefreshHistory(self)
+
+    @property
+    def stage(self):
+        return self._stage
+
+    @stage.setter
+    def stage(self, value):
+        self._stage = value
+        history = getattr(self, 'refresh_history', None)
+        if history:
+            history.stage(value)
 
     @staticmethod
     def bound_restart_diagnostic(report):
         return bounded_diagnostic(report, max_bytes=24 * 1024)
+
+    @staticmethod
+    def bound_refresh_diagnostic(report):
+        return bounded_diagnostic(report)
 
     def registered(self):
         return self.m.registered_profiles()
@@ -175,6 +194,10 @@ class Profiles:
             result['rpc'] = error.response
         if isinstance(error, OSError):
             result['errno'] = error.errno
+        if hasattr(error, 'http_statuses'):
+            result['httpStatuses'] = error.http_statuses
+        if hasattr(error, 'refresh_operation_id'):
+            result['refreshOperationId'] = error.refresh_operation_id
         if error.__cause__:
             result['cause'] = self.error(error.__cause__, ancestors)
         elif error.__context__ and not error.__suppress_context__:
@@ -241,7 +264,7 @@ class Profiles:
             restart = latest
         restart_status = restart['status'] if restart else None
         restart_error = restart.get('failure') if restart else None
-        result = {'status': 'available', 'profiles': rows, 'supportsTokenRefresh': True, 'managedBy': 'remodex', 'supportsImportExport': True,
+        result = {'status': 'available', 'profiles': rows, 'supportsTokenRefresh': True, 'managedBy': 'remodex', 'supportsImportExport': True, 'supportsValidatedImport': True,
                 'supportsManualRestart': restarts.supported(),
                 'currentProfile': self.metadata('current', active_auth) if self.socket or self.owned else None,
                 'restartStatus': 'restart_scheduled' if restart_status in PENDING else 'ready' if restart_status == 'recovered' else restart_status,
@@ -351,6 +374,8 @@ class Profiles:
             raise ProfileError('INVALID_PROFILE', 'Authorization links are not supported')
         if name is not None and (revision != 'missing' or directory.exists()):
             raise ProfileError('PROFILE_CHANGED', 'Authorization already exists; reload before adding')
+        if name is not None:
+            self.clean_label(name)
         if revision == 'missing' and (self.m.STATE / 'removed' / number).exists():
             raise ProfileError('PROFILE_CHANGED', 'Authorization was removed; reload before adding')
         upload = Path(source)
@@ -368,6 +393,12 @@ class Profiles:
                 raise ProfileError('PROFILE_CHANGED', 'Authorization no longer exists')
         else:
             self.target(number, revision)
+        from auth_import import validate_import
+        raw, auth, validation_work = validate_import(self, raw, auth, ProfileError)
+        # Validation can take time; recheck active identity and revision before writing.
+        self.stage = 'import_commit_validate'
+        if before is not None:
+            self.target(number, revision)
         # Preserve the former file for recovery without including it in metadata or logs.
         self.stage = 'import_commit'
         if before is not None:
@@ -377,15 +408,22 @@ class Profiles:
             raise ProfileError('PROFILE_CHANGED', 'Authorization changed during import')
         if name is not None:
             label = self.clean_label(name)
-            with tempfile.TemporaryDirectory(dir=self.m.PROFILES) as tmp:
+            with self.audit.write_scope(destination, raw, 'import', str(upload)), tempfile.TemporaryDirectory(dir=self.m.PROFILES) as tmp:
                 staged = Path(tmp) / 'profile'
                 self.m.atomic(staged / 'auth.json', raw)
                 self.m.save_json(staged / 'label.json', {'name': label})
                 staged.rename(directory)
                 self.m.sync_directory(self.m.PROFILES)
         else:
-            self.m.atomic(destination, raw)
-        return {'status': 'imported', 'profile': number, 'profileInfo': self.metadata(number, auth)}
+            self.audit.commit(destination, raw, 'import', str(upload))
+        self.stage = 'import_status'
+        state = self.m.state_read()
+        state.setdefault('profiles', {}).setdefault(number, {})['last_result'] = {
+            'profile': number, 'status': 'validated', 'checkedAt': iso(time.time())}
+        self.m.save_json(self.m.STATE / 'state.json', state)
+        self.stage = 'import_cleanup'
+        shutil.rmtree(validation_work)
+        return {'status': 'imported', 'profile': number, 'profileInfo': self.metadata(number, auth), 'validated': True}
 
     def export(self, number, revision):
         self.stage = 'export_validate'
@@ -393,12 +431,12 @@ class Profiles:
         path = (self.m.BASE if number == 'current' else self.m.PROFILES / number) / 'auth.json'
         active_data, active = self.read(self.m.BASE / 'auth.json')
         if number != 'current' and self.m.identity(self.read(path)[1]) == self.m.identity(active):
-            self.m.sync_active_snapshot(path, active_data, active)
+            self.audit.sync(path, active_data, active)
         raw, _ = self.read(path)
         # Immutable, private snapshots use the existing paired workspace file transfer.
         work = Path(tempfile.mkdtemp(prefix='export-', dir=self.m.STATE))
         destination = work / 'auth.json'
-        self.m.atomic(destination, raw)
+        self.audit.commit(destination, raw, 'export', str(path))
         return {'profile': number, 'path': str(destination), 'cwd': str(work),
                 'fileName': 'auth.json', 'byteLength': len(raw)}
 
@@ -409,7 +447,7 @@ class Profiles:
         for number in self.registered():
             path = self.m.PROFILES / number / 'auth.json'
             if self.m.identity(self.read(path)[1]) == self.m.identity(active):
-                results.append({'profile': number, 'snapshot': self.m.sync_active_snapshot(path, raw, active, dry=dry)})
+                results.append({'profile': number, 'snapshot': self.audit.sync(path, raw, active, dry=dry)})
         return results
 
     def maintain_current(self, dry=False):
@@ -456,7 +494,11 @@ class Profiles:
                     entry.update(attemptDay=day, lastAttempt=iso(now))
                     self.m.save_json(self.m.STATE / 'state.json', state)
                     try:
-                        result = self.refreshToken('current', self.metadata('current', active)['revision'])
+                        self.refresh_source = 'automatic-current'
+                        try:
+                            result = self.refreshToken('current', self.metadata('current', active)['revision'])
+                        finally:
+                            self.refresh_source = 'manual'
                         report.update(status='refreshed', snapshots=result['snapshots'])
                         entry['lastResult'] = {'status': 'refreshed', 'at': iso(time.time())}
                     except Exception as error:
@@ -473,6 +515,12 @@ class Profiles:
         if not dry:
             try:
                 self.m.save_json(self.m.STATE / 'last-active-maintenance.json', report)
+                # Evidence is sampled hourly or when outcome/credential changes,
+                # so repeated healthy minute checks do not drown out mutations.
+                self.audit.decision('current_maintenance', {
+                    'outcome': report['status'], 'current': self.audit.snapshot(self.m.BASE / 'auth.json'),
+                    'serverAcceptance': 'not_verified_by_timestamp',
+                    'diagnostic': report.get('diagnostic')})
             except Exception as storage_error:
                 if report.get('status') != 'failed':
                     raise
@@ -481,6 +529,8 @@ class Profiles:
 
     def maintenance(self, dry=False, force=False):
         self.stage = 'maintenance'
+        if not dry:
+            self.refresh_history.recover()
         active_result = self.maintain_current(dry)
         now = time.time()
         today = self.m.dt.datetime.fromtimestamp(now, self.m.BEIJING)
@@ -509,7 +559,7 @@ class Profiles:
                     result = {'profile': number, 'status': 'skipped_revoked', 'diagnostic': revoked['diagnostic']}
                 elif self.m.identity(auth) == self.m.identity(active):
                     result = {'profile': number, 'status': 'skipped_active',
-                              'snapshot': self.m.sync_active_snapshot(path, active_data, active, dry=dry)}
+                              'snapshot': self.audit.sync(path, active_data, active, dry=dry)}
                 elif not due and not force:
                     result = {'profile': number, 'status': 'already_refreshed_or_attempted_today'}
                 elif dry:
@@ -517,21 +567,29 @@ class Profiles:
                 else:
                     entry['last_attempt'] = account_entry['last_attempt'] = now
                     self.m.save_json(self.m.STATE / 'state.json', state)
-                    self.refreshToken(number, self.metadata(number, auth)['revision'])
-                    result = {'profile': number, 'status': 'refreshed'}
+                    self.refresh_source = 'automatic'
+                    try:
+                        refreshed = self.refreshToken(number, self.metadata(number, auth)['revision'])
+                    finally:
+                        self.refresh_source = 'manual'
+                    result = {'profile': number, 'status': 'refreshed', 'refreshOperationId': refreshed.get('refreshOperationId')}
                     entry['last_success'] = account_entry['last_success'] = time.time()
-                if not revoked:
+                if not revoked and result['status'] not in ('already_refreshed_or_attempted_today', 'skipped_active'):
                     entry['last_result'] = result
             except Exception as error:
                 result = {'profile': number, 'status': 'failed', 'diagnostic': bounded_diagnostic(self.error(error))}
                 state['profiles'].setdefault(number, {})['last_result'] = result
             rows.append(result)
             if not dry:
+                self.audit.emit('daily_profile_result', slot=number, outcome=result['status'],
+                                refreshOperationId=result.get('refreshOperationId'),
+                                diagnostic=result.get('diagnostic'))
                 self.m.save_json(self.m.STATE / 'state.json', state)
         report = {'status': 'completed', 'managedBy': 'remodex', 'results': rows, 'checkedAt': iso(now),
                   'activeMaintenance': active_result,
                   'nextCheck': self.m.timestamp(next_check.timestamp()), 'completedDay': today.date().isoformat()}
         if not dry:
+            self.refresh_history.daily(report)
             state['remodexSchedule'] = {k: v for k, v in report.items() if k not in ('results', 'activeMaintenance')}
             self.m.save_json(self.m.STATE / 'state.json', state)
             self.m.save_json(self.m.STATE / 'last-remodex-run.json', report)
@@ -562,6 +620,21 @@ class Profiles:
             raise ProfileError('TOKEN_REFRESH_EXPIRED', 'Refreshed access token has no valid future expiry')
 
     def refreshToken(self, number, revision):
+        try:
+            return self.refresh_history.run(number, revision, lambda: self._refresh_token(number, revision))
+        except Exception as error:
+            if number != 'current' and number in self.registered():
+                try:
+                    state = self.m.state_read()
+                    state['profiles'].setdefault(number, {})['last_result'] = {
+                        'profile': number, 'status': 'failed', 'at': iso(time.time()),
+                        'diagnostic': bounded_diagnostic(self.error(error))}
+                    self.m.save_json(self.m.STATE / 'state.json', state)
+                except Exception as storage_error:
+                    error.suppressed = getattr(error, 'suppressed', []) + [storage_error]
+            raise
+
+    def _refresh_token(self, number, revision):
         if number != 'current':
             _, _, auth = self.target(number, revision)
             state = self.m.state_read()
@@ -570,7 +643,14 @@ class Profiles:
             state['profiles'].setdefault(number, {})['last_attempt'] = now
             state.setdefault('accounts', {}).setdefault(key, {})['last_attempt'] = now
             self.m.save_json(self.m.STATE / 'state.json', state)
-            return self.run_isolated(number, revision, refresh_token=True)
+            result = self.run_isolated(number, revision, refresh_token=True)
+            self.stage = 'refresh_record_result'
+            state = self.m.state_read()
+            for entry in (state['profiles'].setdefault(number, {}), state.setdefault('accounts', {}).setdefault(key, {})):
+                entry['last_success'] = time.time()
+                entry['last_result'] = {'profile': number, 'status': 'refreshed'}
+            self.m.save_json(self.m.STATE / 'state.json', state)
+            return result
         if not self.socket:
             raise ProfileError('RUNTIME_UNAVAILABLE', 'The connected daemon has no local control socket')
         from websockets.sync.client import unix_connect
@@ -612,6 +692,7 @@ class Profiles:
         self.stage = 'refresh_current_verify'
         updated = self.read(path)[1]
         self.verify_refresh(auth, updated)
+        self.stage = 'refresh_current_persisted'
         snapshots = self.sync_current_snapshots()
         if any(row['snapshot'] in ('kept_newer_saved', 'version_order_unknown') for row in snapshots):
             raise ProfileError('CURRENT_SYNC_CONFLICT', 'Codex persisted refreshed credentials, but a saved credential version could not safely be replaced; both files are retained')
@@ -687,6 +768,7 @@ class Profiles:
                 self.target(number, revision)
                 if path.read_bytes() != before:
                     raise ProfileError('PROFILE_CHANGED', 'Authorization changed before refresh')
+                self.stage = 'refresh_request'
                 rpc.call(2, 'getAuthStatus', {'refreshToken': True, 'includeToken': False})
                 self.stage = 'refresh_verify'
                 self.verify_refresh(auth, self.read(work / 'auth.json')[1])
@@ -728,8 +810,13 @@ class Profiles:
             # Never modify active auth; retain the private recovery directory on conflicts.
             try:
                 if (work / 'auth.json').exists():
+                    if refresh_token:
+                        self.stage = 'refresh_commit_validate'
                     after, updated = self.read(work / 'auth.json')
                     if after != before:
+                        self.audit.emit('isolated_credential_changed', slot=number, action=action,
+                                        before=self.audit.version(before, auth), after=self.audit.version(after, updated),
+                                        source=str(work / 'auth.json'), destination=str(path))
                         if self.m.identity(updated) != self.m.identity(auth):
                             raise ProfileError('IDENTITY_CHANGED', 'Query account changed; credentials retained at ' + str(work))
                         if path.read_bytes() != before:
@@ -738,7 +825,11 @@ class Profiles:
                             raise ProfileError('PROFILE_ACTIVE', 'Profile became active; credentials retained at ' + str(work))
                         if refresh_token:
                             self.verify_refresh(auth, updated)
-                        self.m.atomic(path, after)
+                        if refresh_token:
+                            self.stage = 'refresh_commit'
+                        self.audit.commit(path, after, action + '_persist', str(work / 'auth.json'))
+                        if refresh_token:
+                            self.stage = 'refresh_committed'
                 shutil.rmtree(work)
             except Exception as error:
                 secondary(error)
@@ -758,8 +849,17 @@ class Profiles:
                     secondary(error)
             self.stage = failed_stage if failure else action + '_complete'
         if failure:
-            raise self.record_revocation(auth, failure,
+            classified = self.record_revocation(auth, failure,
                 getattr(failure, 'runtime_diagnostic', {}).get('stderr', ''))
+            statuses = getattr(failure, 'runtime_diagnostic', {}).get('httpStatuses', [])
+            if classified is failure and getattr(failure, 'code', None) == 'TOKEN_REFRESH_UNCONFIRMED' and statuses:
+                rejected = ProfileError('TOKEN_REFRESH_HTTP_REJECTED',
+                    'Codex refresh request returned HTTP ' + ', '.join(statuses) + '; no renewed credential was saved. The provider rejection reason was not exposed by Codex.')
+                rejected.profile_stage = 'refresh_request'
+                rejected.http_statuses = statuses
+                rejected.__cause__ = failure
+                raise rejected
+            raise classified
         result['profileInfo'] = self.metadata(number, self.read(path)[1])
         if refresh_token or reset:
             return result
@@ -779,7 +879,7 @@ def main():
     parser.add_argument('--force', action='store_true')
     parser.add_argument('--home', required=True)
     parser.add_argument('action', choices=('list', 'status', 'check', 'import', 'rename', 'remove', 'export', 'maintenance', 'query', 'refreshToken',
-                                           'runtime-quota', 'reset-card', 'switch', 'restart', 'restart-progress', 'adopt', 'restart-history', 'run-restart'))
+                                           'runtime-quota', 'reset-card', 'switch', 'restart', 'restart-progress', 'adopt', 'restart-history', 'run-restart', 'refresh-history', 'credential-history'))
     parser.add_argument('--credit-id')
     parser.add_argument('--name')
     parser.add_argument('--expected-name')
@@ -811,6 +911,13 @@ def main():
         if manager.BASE.resolve() != Path(args.home).resolve():
             raise ProfileError('RUNTIME_MISMATCH', 'Auth manager belongs to a different Codex home')
         manager.STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if args.action == 'credential-history':
+            print(json.dumps({'ok': True, 'result': api.audit.read_events()}))
+            return
+        if args.action == 'refresh-history':
+            result = api.refresh_history.view(args.operation_id)
+            print(json.dumps({'ok': True, 'result': result}))
+            return
         if args.action == 'runtime-quota':
             if not api.socket and not api.owned:
                 raise ProfileError('RUNTIME_UNAVAILABLE', 'Live quota requires the local Codex control socket')
@@ -833,38 +940,39 @@ def main():
                 fcntl.flock(lock, fcntl.LOCK_EX if args.action == 'run-restart' else fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as error:
                 raise ProfileError('MANAGER_BUSY', 'Account maintenance is running; try again later') from error
-            if args.action in ('list', 'status'):
-                result = getattr(api, args.action)()
-            elif args.action == 'adopt':
-                if not args.confirmation or not re.fullmatch('[a-f0-9]{64}', args.confirmation):
-                    raise ProfileError('CONFIRMATION_REQUIRED', 'Review and confirm the running listener first')
-                result = RestartOperations(api).schedule(adoption=args.confirmation)
-            elif args.action == 'restart':
-                result = RestartOperations(api).schedule(allow_stopped=args.start_if_stopped, expected_runtime=args.confirmation)
-            elif args.action == 'restart-history':
-                history = RestartOperations(api).history(HISTORY_LIMIT)
-                legacy = api.legacy_restart(None, ())
-                result = {'restartHistory': [*history[:HISTORY_LIMIT - 1], legacy] if legacy else history}
-            elif args.action == 'run-restart':
-                result = RestartOperations(api).run(args.operation_id)
-            elif args.action == 'maintenance':
-                result = api.maintenance(args.dry_run, args.force)
-            elif args.action == 'reset-card':
-                result = api.reset_card(args.profile, args.revision, args.credit_id, args.confirmation)
-            elif args.action == 'import':
-                result = api.import_profile(args.profile, args.revision, args.source, args.name)
-            elif args.action == 'rename':
-                result = api.rename(args.profile, args.revision, args.name, args.expected_name)
-            else:
-                result = getattr(api, args.action)(args.profile, args.revision)
-            if api.owned and args.action in ('switch', 'restart') and result['status'] == 'restart_scheduled':
-                from auth_restarts import DELAY
-                print(json.dumps({'ok': True, 'result': result}), flush=True)
-                time.sleep(DELAY)
-                # Same lock, same bridge connection. The original acknowledgement
-                # is already on the phone; progress and failures are durable.
-                RestartOperations(api).run(result['operationId'])
-                return
+            with api.audit.operation_scope(args.action, args.profile, args.operation_id):
+                if args.action in ('list', 'status'):
+                    result = getattr(api, args.action)()
+                elif args.action == 'adopt':
+                    if not args.confirmation or not re.fullmatch('[a-f0-9]{64}', args.confirmation):
+                        raise ProfileError('CONFIRMATION_REQUIRED', 'Review and confirm the running listener first')
+                    result = RestartOperations(api).schedule(adoption=args.confirmation)
+                elif args.action == 'restart':
+                    result = RestartOperations(api).schedule(allow_stopped=args.start_if_stopped, expected_runtime=args.confirmation)
+                elif args.action == 'restart-history':
+                    history = RestartOperations(api).history(HISTORY_LIMIT)
+                    legacy = api.legacy_restart(None, ())
+                    result = {'restartHistory': [*history[:HISTORY_LIMIT - 1], legacy] if legacy else history}
+                elif args.action == 'run-restart':
+                    result = RestartOperations(api).run(args.operation_id)
+                elif args.action == 'maintenance':
+                    result = api.maintenance(args.dry_run, args.force)
+                elif args.action == 'reset-card':
+                    result = api.reset_card(args.profile, args.revision, args.credit_id, args.confirmation)
+                elif args.action == 'import':
+                    result = api.import_profile(args.profile, args.revision, args.source, args.name)
+                elif args.action == 'rename':
+                    result = api.rename(args.profile, args.revision, args.name, args.expected_name)
+                else:
+                    result = getattr(api, args.action)(args.profile, args.revision)
+                if api.owned and args.action in ('switch', 'restart') and result['status'] == 'restart_scheduled':
+                    from auth_restarts import DELAY
+                    print(json.dumps({'ok': True, 'result': result}), flush=True)
+                    time.sleep(DELAY)
+                    # Same lock, same bridge connection. The original acknowledgement
+                    # is already on the phone; progress and failures are durable.
+                    RestartOperations(api).run(result['operationId'])
+                    return
         print(json.dumps({'ok': True, 'result': result}))
         if args.action == 'run-restart' and result and result['status'] == 'failed':
             raise SystemExit(1)

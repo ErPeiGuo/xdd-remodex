@@ -20,9 +20,20 @@ function createAuthMaintenance({ resolveAuthFile, endpoint, enabled = process.en
       const result = await manage('maintenance', {}, file, { endpoint });
       const state = path.join(path.dirname(file.path), 'auth-profiles', 'maintenance');
       await fs.mkdir(state, { recursive: true, mode: 0o700 });
+      let failedProfiles = (result.results || []).filter(row => row.status === 'failed').map(row => row.profile);
+      try {
+        const persisted = JSON.parse(await fs.readFile(path.join(state, 'state.json'), 'utf8'));
+        failedProfiles = Object.entries(persisted.profiles || {}).filter(([, row]) => row.last_result?.status === 'failed').map(([id]) => id);
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+        if (!result.results) {
+          try { failedProfiles = JSON.parse(await fs.readFile(path.join(state, 'remodex-scheduler.json'), 'utf8')).failedProfiles || []; }
+          catch (previousError) { if (previousError.code !== 'ENOENT') throw previousError; }
+        }
+      }
       const status = { owner: 'remodex', pid: process.pid, instance, startedAt,
         lastCheckAt: new Date().toISOString(), nextCheck: result.nextCheck,
-        status: result.status, failedProfiles: (result.results || []).filter(row => row.status === 'failed').map(row => row.profile) };
+        status: result.status, failedProfiles };
       const temporary = path.join(state, '.scheduler-' + instance + '.tmp');
       await fs.writeFile(temporary, JSON.stringify(status) + '\n', { mode: 0o600 });
       await fs.rename(temporary, path.join(state, 'remodex-scheduler.json'));

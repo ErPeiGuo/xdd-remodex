@@ -15,25 +15,30 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
-internal const val MAX_FILE_UPLOAD_BYTES = 100L * 1024 * 1024
+internal const val MAX_FILE_UPLOAD_BYTES = 500L * 1024 * 1024
+internal const val MAX_FILE_UPLOAD_CHUNK_BYTES = 1024 * 1024
 internal data class UploadedFile(val path: String, val byteLength: Long, val sha256: String)
 
 internal class WorkspaceFileUploadService(private val repository: CodexRepository) {
     // The caller owns input. At most one bounded chunk is held while waiting for its acknowledgement.
-    suspend fun upload(fileName: String, size: Long?, input: InputStream, onProgress: suspend (Long) -> Unit): UploadedFile = withContext(Dispatchers.IO) {
+    suspend fun upload(fileName: String, size: Long?, input: InputStream, onProgress: suspend (Long) -> Unit): UploadedFile =
+        com.remodex.mobile.core.notification.BackgroundSessionWork.gate.withWork { uploadActive(fileName, size, input, onProgress) }
+
+    private suspend fun uploadActive(fileName: String, size: Long?, input: InputStream, onProgress: suspend (Long) -> Unit): UploadedFile = withContext(Dispatchers.IO) {
         if (size != null && (size < 0 || size > MAX_FILE_UPLOAD_BYTES)) {
-            throw FileTransferFailure("upload_begin", "upload_too_large", "File exceeds 100 MB")
+            throw FileTransferFailure("upload_begin", "upload_too_large", "File exceeds 500 MB")
         }
         var uploadId: String? = null
         try {
             val start = request("workspace/uploadBegin", mapOf(
                 "fileName" to JSONValue.Str(fileName), "byteLength" to (size?.let(JSONValue::NumLong) ?: JSONValue.Null),
+                "maxChunkBytes" to JSONValue.NumLong(MAX_FILE_UPLOAD_CHUNK_BYTES.toLong()),
             ))
             uploadId = start["uploadId"]?.stringValue
                 ?: throw FileTransferFailure("upload_begin", "invalid_response", "Upload ID is missing")
             val chunkSize = start["chunkBytes"]?.longValue
             val serverLimit = start["maxBytes"]?.longValue
-            if (chunkSize == null || chunkSize !in 1..262144 || serverLimit == null || serverLimit <= 0) {
+            if (chunkSize == null || chunkSize !in 1..MAX_FILE_UPLOAD_CHUNK_BYTES.toLong() || serverLimit == null || serverLimit <= 0) {
                 throw FileTransferFailure("upload_begin", "invalid_response", "Invalid upload limits")
             }
             val limit = minOf(MAX_FILE_UPLOAD_BYTES, serverLimit)
@@ -50,7 +55,7 @@ internal class WorkspaceFileUploadService(private val repository: CodexRepositor
                 if (count < 0) break
                 if (count == 0) throw FileTransferFailure("upload_read", "read_stalled", "File input made no progress")
                 if (offset + count > limit || (size != null && offset + count > size)) {
-                    throw FileTransferFailure("upload_read", "upload_too_large", "File exceeds its declared size or the 100 MB limit")
+                    throw FileTransferFailure("upload_read", "upload_too_large", "File exceeds its declared size or the negotiated upload limit ($limit bytes)")
                 }
                 val data = buffer.copyOf(count)
                 val row = request("workspace/uploadChunk", mapOf(

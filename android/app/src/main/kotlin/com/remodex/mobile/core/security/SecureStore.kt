@@ -33,6 +33,11 @@ class SecureStore(
         prefs.edit().putString(key, value).apply()
     }
 
+    /** Destructive-operation receipts must reach storage before the remote mutation. */
+    fun writeStringDurably(key: String, value: String) {
+        if (!prefs.edit().putString(key, value).commit()) throw java.io.IOException("Cannot persist operation draft before submission")
+    }
+
     @Synchronized
     fun readRelayReplayCursor() = Pair(
         readString(CodexSecureKeys.relayBridgeReplayEpoch),

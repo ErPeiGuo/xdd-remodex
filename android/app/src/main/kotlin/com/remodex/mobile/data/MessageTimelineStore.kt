@@ -10,6 +10,7 @@ import com.remodex.mobile.core.model.CodexPlanState
 import com.remodex.mobile.core.model.CodexPlanStep
 import com.remodex.mobile.core.model.CodexSubagentAction
 import com.remodex.mobile.core.model.CodexSubagentRef
+import com.remodex.mobile.core.model.HistoryMemoryPolicy
 import com.remodex.mobile.core.model.CodexSubagentState
 import com.remodex.mobile.core.persistence.CodexMessagePersistence
 import java.time.Instant
@@ -26,7 +27,10 @@ import kotlinx.coroutines.sync.withLock
 internal class MessageTimelineStore(
     initialMessages: Map<String, List<CodexMessage>>,
     private val saveMessages: (Map<String, List<CodexMessage>>) -> Unit,
+    private val onHistoryTrimmed: (Set<String>) -> Unit,
 ) {
+    constructor(initialMessages: Map<String, List<CodexMessage>>, saveMessages: (Map<String, List<CodexMessage>>) -> Unit) :
+        this(initialMessages, saveMessages, {})
     private data class SubagentIdentityEntry(
         val threadId: String? = null,
         val agentId: String? = null,
@@ -38,6 +42,62 @@ internal class MessageTimelineStore(
     }
 
     private val mutex = Mutex()
+    private var memoryActiveThread: String? = null
+    private var memoryReadingThread: String? = null
+    private var memoryReaderOwner: String? = null
+    private var memoryPolicyEnabled = false
+    private val memoryRecency = LinkedHashSet<String>()
+    internal val trimmedHistoryThreads = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    internal val historyCacheEpochs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    suspend fun retainHistoryWindow(threadId: String?, reading: Boolean, readerId: String? = null) = mutex.withLock {
+        memoryPolicyEnabled = true
+        if (memoryActiveThread != threadId) memoryReaderOwner = null
+        if (readerId != null) memoryReaderOwner = readerId
+        memoryActiveThread = threadId
+        memoryReadingThread = threadId.takeIf { reading }
+        if (threadId != null) { memoryRecency.remove(threadId); memoryRecency.add(threadId) }
+        publishMessages(_messagesByThread.value)
+    }
+
+    suspend fun releaseHistoryWindow(threadId: String, readerId: String) = mutex.withLock {
+        if (memoryActiveThread != threadId || memoryReaderOwner != readerId) return@withLock
+        memoryReaderOwner = null
+        memoryReadingThread = null
+        publishMessages(_messagesByThread.value)
+    }
+
+    private fun boundedHistory(map: Map<String, List<CodexMessage>>, retainPageFor: String?): Map<String, List<CodexMessage>> {
+        if (!memoryPolicyEnabled) return map
+        val recent = (memoryRecency.toList().asReversed() + map.keys.toList().asReversed()).distinct()
+            .filter { it != memoryActiveThread }.take(HistoryMemoryPolicy.RECENT_THREADS).toSet()
+        val trimmed = mutableSetOf<String>()
+        val result = map.mapValues { (id, rows) ->
+            val kept = when {
+                id == memoryReadingThread || id == retainPageFor -> rows
+                id == memoryActiveThread && !HistoryMemoryPolicy.overBudget(rows) -> rows
+                id == memoryActiveThread || id in recent -> HistoryMemoryPolicy.tail(rows)
+                else -> rows.filter(HistoryMemoryPolicy::protected)
+            }
+            if (kept.size != rows.size) {
+                trimmed.add(id)
+                trimmedHistoryThreads.add(id)
+                historyCacheEpochs.compute(id) { _, epoch -> (epoch ?: 0L) + 1 }
+            }
+            kept
+        }.filterValues { it.isNotEmpty() }
+        if (trimmed.isEmpty()) return map
+        memoryRecency.retainAll(result.keys)
+        _conversationQuestionsByThread.value = result.mapValues { (_, rows) -> rows.mapNotNull { it.structuredUserInputRequest } }.filterValues { it.isNotEmpty() }
+        _questionThreadIds.value = result.filterValues(::hasOpenAsyncQuestion).keys
+        rebuildSubagentIdentityDirectory(result.values.flatten())
+        onHistoryTrimmed(trimmed)
+        return result
+    }
+    private val removedTurns = java.util.concurrent.ConcurrentHashMap<String, Set<String>>()
+    fun markTurnRemoved(threadId: String, turnId: String) {
+        removedTurns.compute(threadId) { _, ids -> ids.orEmpty() + turnId }
+    }
     private val subagentIdentityByThreadId = mutableMapOf<String, SubagentIdentityEntry>()
     private val subagentIdentityByAgentId = mutableMapOf<String, SubagentIdentityEntry>()
 
@@ -51,11 +111,12 @@ internal class MessageTimelineStore(
     private fun hasOpenAsyncQuestion(messages: List<CodexMessage>) = messages.any {
         it.structuredUserInputRequest?.isAnswerableAsync == true
     }
-    private fun publishQuestionMessages(map: Map<String, List<CodexMessage>>, threadId: String) {
-        val questions = map[threadId].orEmpty().mapNotNull { it.structuredUserInputRequest }
+    private fun publishQuestionMessages(map: Map<String, List<CodexMessage>>, threadId: String, retainPage: Boolean = false) {
+        val visibleRows = map[threadId].orEmpty().filter { it.turnId !in removedTurns[threadId].orEmpty() }
+        val questions = visibleRows.mapNotNull { it.structuredUserInputRequest }
         _conversationQuestionsByThread.value = if (questions.isEmpty()) _conversationQuestionsByThread.value - threadId else _conversationQuestionsByThread.value + (threadId to questions)
-        _questionThreadIds.value = if (hasOpenAsyncQuestion(map[threadId].orEmpty())) _questionThreadIds.value + threadId else _questionThreadIds.value - threadId
-        publishMessages(map)
+        _questionThreadIds.value = if (hasOpenAsyncQuestion(visibleRows)) _questionThreadIds.value + threadId else _questionThreadIds.value - threadId
+        publishMessages(map, threadId.takeIf { retainPage })
     }
 
     init {
@@ -88,9 +149,15 @@ internal class MessageTimelineStore(
         saveMessages = {},
     )
 
-    private fun publishMessages(map: Map<String, List<CodexMessage>>) {
-        _messagesByThread.value = map
-        saveMessages(map)
+    private fun publishMessages(map: Map<String, List<CodexMessage>>, retainPageFor: String? = null) {
+        var visible = boundedHistory(map, retainPageFor)
+        // Only inspect edited threads, not every cached conversation on each streaming delta.
+        for ((id, removed) in removedTurns) {
+            val rows = visible[id] ?: continue
+            if (rows.any { it.turnId in removed }) visible = visible.toMutableMap().also { it[id] = rows.filter { row -> row.turnId !in removed } }
+        }
+        _messagesByThread.value = visible
+        saveMessages(visible)
     }
 
     suspend fun replaceAll(messagesByThread: Map<String, List<CodexMessage>>) {
@@ -150,6 +217,29 @@ internal class MessageTimelineStore(
                 } else {
                     HistoryMessageMerge.mergeRecentPage(existing, incoming)
                 }).map(::resolveSubagentMessageIdentities).let(ConversationQuestionCodec::reconcile)
+            publishQuestionMessages(map, threadId, retainPage = true)
+        }
+    }
+
+    /** Drop the pre-revert snapshot, preserving live rows received after the notification. */
+    suspend fun replaceRevertedHistory(threadId: String, incoming: List<CodexMessage>, baselineIds: Set<String>,
+        requireCurrentRequest: () -> Unit = {}) {
+        mutex.withLock {
+            requireCurrentRequest()
+            val map = _messagesByThread.value.toMutableMap()
+            val live = map[threadId].orEmpty().filter { it.id !in baselineIds }
+            val rows = HistoryMessageMerge.mergeRecentPage(live, incoming)
+            rebuildSubagentIdentityDirectory(rows)
+            map[threadId] = rows.map(::resolveSubagentMessageIdentities).let(ConversationQuestionCodec::reconcile)
+            publishQuestionMessages(map, threadId)
+        }
+    }
+
+    suspend fun removeTurnMessages(threadId: String, turnId: String) {
+        markTurnRemoved(threadId, turnId)
+        mutex.withLock {
+            val map = _messagesByThread.value.toMutableMap()
+            map[threadId] = map[threadId].orEmpty().filter { it.turnId != turnId }
             publishQuestionMessages(map, threadId)
         }
     }
@@ -1076,13 +1166,31 @@ internal class MessageTimelineStore(
         threadId: String,
         text: String,
         attachments: List<CodexImageAttachment> = emptyList(),
+        localMessageId: String? = null,
     ): String {
         val trimmed = text.trim()
-        val id = UUID.randomUUID().toString()
+        val id = localMessageId ?: UUID.randomUUID().toString()
+        require(id.isNotBlank()) { "Local message identity is empty" }
         if (trimmed.isEmpty() && attachments.isEmpty()) return id
         mutex.withLock {
             val map = _messagesByThread.value.toMutableMap()
             val list = map[threadId].orEmpty().toMutableList()
+            val existingIndex = list.indexOfFirst { it.id == id }
+            if (existingIndex >= 0) {
+                val existing = list[existingIndex]
+                require(existing.role == CodexMessageRole.user && existing.kind == CodexMessageKind.chat &&
+                    existing.text == trimmed && compatibleUserAttachments(existing.attachments, attachments)) {
+                    "A send identity cannot be reused for different message content"
+                }
+                // Preserve the stable row, ordering and attachments throughout a retry.
+                // A confirmed server echo is authoritative even if its RPC acknowledgement failed.
+                if (existing.deliveryState != CodexMessageDeliveryState.confirmed) {
+                    list[existingIndex] = existing.copy(deliveryState = CodexMessageDeliveryState.pending)
+                    map[threadId] = list
+                    publishMessages(map)
+                }
+                return@withLock
+            }
             list.add(
                 CodexMessage(
                     id = id,
@@ -1101,6 +1209,25 @@ internal class MessageTimelineStore(
             publishMessages(map)
         }
         return id
+    }
+
+    fun isUserMessageConfirmed(threadId: String, id: String): Boolean =
+        _messagesByThread.value[threadId].orEmpty().any {
+            it.id == id && it.role == CodexMessageRole.user && it.deliveryState == CodexMessageDeliveryState.confirmed
+        }
+
+    /** Called only after this exact retry has been durably staged in the send queue. */
+    suspend fun discardFailedUserMessage(threadId: String, id: String) {
+        mutex.withLock {
+            val map = _messagesByThread.value.toMutableMap()
+            val rows = map[threadId].orEmpty()
+            val retained = rows.filterNot {
+                it.id == id && it.role == CodexMessageRole.user && it.deliveryState == CodexMessageDeliveryState.failed
+            }
+            if (retained.size == rows.size) return@withLock
+            map[threadId] = retained
+            publishMessages(map)
+        }
     }
 
     /** A server echo may already have confirmed this row while the submit request was in flight. */
@@ -1127,6 +1254,8 @@ internal class MessageTimelineStore(
             val idx = list.indexOfFirst { it.id == messageId }
             if (idx >= 0) {
                 val m = list[idx]
+                if (m.deliveryState == CodexMessageDeliveryState.confirmed &&
+                    deliveryState != CodexMessageDeliveryState.confirmed) return@withLock
                 list[idx] =
                     m.copy(
                         deliveryState = deliveryState,

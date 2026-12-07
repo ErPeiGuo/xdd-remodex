@@ -29,17 +29,23 @@ internal suspend fun CodexService.syncThreadHistoryInternal(
 ) {
     if (!sessionReady) return
     val tid = threadId.trim().ifEmpty { return }
-    if (!force && hydratedThreadIds.contains(tid)) return
+    val cacheTrimmed = tid in messageTimelineStore.trimmedHistoryThreads
+    val cacheEpoch = messageTimelineStore.historyCacheEpochs[tid]
+    val resetGapBoundary = cacheTrimmed || _threadHistoryPaginationByThread.value[tid]?.initialTurnsLoaded != true
+    if (!force && !cacheTrimmed && hydratedThreadIds.contains(tid)) return
     val generation = connectionGeneration
     val ticket = loadingHistory.begin(tid, replaceInFlight) ?: return
     val replacement = sourceReplacements[tid]
+    val reversion = historyReversions[tid]
     val previousTail = messagesByThread.value[tid].orEmpty().lastOrNull {
         !it.itemId.isNullOrBlank() && !it.turnId.isNullOrBlank() &&
             it.deliveryState == com.remodex.mobile.core.model.CodexMessageDeliveryState.confirmed
-    }?.takeIf { replacement == null && it.turnId?.startsWith("ipc-turn-") != true }?.let { it.turnId!! to it.itemId!! }
+    }?.takeIf { replacement == null && reversion == null && it.turnId?.startsWith("ipc-turn-") != true }?.let { it.turnId!! to it.itemId!! }
     fun requireCurrentRequest() {
         requireHistoryConnection(generation)
         loadingHistory.requireCurrent(tid, ticket)
+        if (messageTimelineStore.historyCacheEpochs[tid] != cacheEpoch) throw kotlinx.coroutines.CancellationException("History cache window changed")
+        if (historyReversions[tid] !== reversion) throw kotlinx.coroutines.CancellationException("History was reverted")
     }
     val sidebarRequest = codexSidebar.begin(resolvedMacScopedPersistenceDeviceId())
     var activityRevision: String? = null
@@ -63,7 +69,7 @@ internal suspend fun CodexService.syncThreadHistoryInternal(
             readInitialThreadRpc(tid, method, params, ::sendRequestImpl).also { requireCurrentRequest() }
         }
         var page = readRecent()
-        if (replacement != null && messagesByThread.value[tid].orEmpty().isNotEmpty()) {
+        if (replacement != null && reversion == null && messagesByThread.value[tid].orEmpty().isNotEmpty()) {
             // The desktop can announce a source change before its canonical rows become readable.
             for (waitMillis in listOf(150L, 450L)) {
                 if (page.turns.isNotEmpty() || page.nextCursor != null) break
@@ -79,55 +85,29 @@ internal suspend fun CodexService.syncThreadHistoryInternal(
         val threadObject = page.threadObject(metadata.map)
         val messages = ThreadHistoryDecoder.decodeFromThreadRead(tid, threadObject)
         requireCurrentRequest()
-        if (messages.isNotEmpty()) messageTimelineStore.mergeThreadHistory(
+        if (reversion != null) messageTimelineStore.replaceRevertedHistory(tid, messages, reversion, ::requireCurrentRequest)
+        else if (messages.isNotEmpty()) messageTimelineStore.mergeThreadHistory(
             tid, messages, isItemPage = page.itemPage, requireCurrentRequest = ::requireCurrentRequest,
         )
         requireCurrentRequest()
         if (!page.itemPage) rehydrateRunningTurnFromThreadRead(tid, threadObject)
         ContextWindowUsageCodec.decodeFromThreadReadThreadObject(threadObject)?.let { applyLiveContextWindowUsage(tid, it) }
-        markThreadHistoryPage(tid, page, messages.firstOrNull()?.turnId, messages.firstOrNull()?.id, initialLoad = true, activityRevision = activityRevision, resetCursor = replacement != null)
+        markThreadHistoryPage(tid, page, messages.firstOrNull()?.turnId, messages.firstOrNull()?.id, initialLoad = true, activityRevision = activityRevision, resetCursor = cacheTrimmed || replacement != null || reversion != null)
+        messageTimelineStore.trimmedHistoryThreads.remove(tid)
+        if (reversion != null) historyReversions.computeIfPresent(tid) { _, current -> if (current === reversion) null else current }
         if (replacement != null) sourceReplacements.remove(tid, replacement)
-        if (!sourceReplacements.containsKey(tid)) hydratedThreadIds.add(tid)
+        if (!sourceReplacements.containsKey(tid) && !historyReversions.containsKey(tid)) hydratedThreadIds.add(tid)
         if (page.itemPage && previousTail != null && previousTail !in page.itemKeys && page.nextCursor != null) {
-            // First page is already visible. Fill a reconnect gap in the background
-            // until the native window meets cached history; never block the first paint.
-            val revision = _threadHistoryPaginationByThread.value[tid]?.initialLoadRevision
-            scope.launch {
-                var anchor = page.itemKeys.firstNotNullOfOrNull { (turn, item) ->
-                    messagesByThread.value[tid]?.firstOrNull { it.turnId == turn && it.itemId == item }?.id
-                }
-                fun requireCurrentGap() {
-                    requireHistoryConnection(generation)
-                    if (activeThreadId.value != tid || _threadHistoryPaginationByThread.value[tid]?.initialLoadRevision != revision) {
-                        throw kotlinx.coroutines.CancellationException("Recent history gap request superseded")
-                    }
-                }
-                try {
-                    // Gap catch-up uses its own cursor, never the user's oldest loaded boundary.
-                    walkRecentHistoryGap(page.nextCursor, previousTail, requireCurrent = ::requireCurrentGap,
-                        fetch = { cursor -> fetchThreadItemPage(tid, cursor) { method, params -> sendRequestImpl(method, params) } },
-                        merge = { gapPage ->
-                            val rows = ThreadHistoryDecoder.decodeFromThreadRead(tid, gapPage.threadObject(emptyMap()))
-                            if (rows.isNotEmpty()) messageTimelineStore.mergeThreadHistory(
-                                tid, rows, isItemPage = true, isOlderPage = true, olderPageBeforeMessageId = anchor,
-                                requireCurrentRequest = ::requireCurrentGap,
-                            )
-                            anchor = gapPage.itemKeys.firstNotNullOfOrNull { (turn, item) ->
-                                messagesByThread.value[tid]?.firstOrNull { it.turnId == turn && it.itemId == item }?.id
-                            } ?: anchor
-                        },
-                    )
-                } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
-                catch (failure: Exception) {
-                    try { requireCurrentGap() }
-                    catch (cancelled: kotlinx.coroutines.CancellationException) {
-                        cancelled.initCause(failure)
-                        throw cancelled
-                    }
-                    recordThreadHistoryFailure(tid, "thread/items/list recent-gap", failure)
-                }
+            // Keep a resumable cursor instead of walking an unbounded reconnect gap.
+            // User-driven history loads fill this window before the older cached boundary.
+            _threadHistoryPaginationByThread.update { states ->
+                val state = states[tid] ?: return@update states
+                states + (tid to state.copy(recentGapCursor = page.nextCursor,
+                    recentGapTail = previousTail, recentGapAnchor = messages.firstOrNull()?.id,
+                    recentGapOwnsBoundary = resetGapBoundary || state.recentGapOwnsBoundary))
             }
         }
+
     } catch (e: kotlinx.coroutines.CancellationException) {
         throw e
     } catch (e: Exception) {
@@ -135,6 +115,10 @@ internal suspend fun CodexService.syncThreadHistoryInternal(
             throw kotlinx.coroutines.CancellationException("Replaced history request failed at $stage").apply { initCause(e) }
         }
         if (e is ThreadAwaitingFirstMessage) {
+            if (reversion != null) {
+                messageTimelineStore.replaceRevertedHistory(tid, emptyList(), reversion, ::requireCurrentRequest)
+                historyReversions.computeIfPresent(tid) { _, current -> if (current === reversion) null else current }
+            }
             logAwaitingHistory(tid, e)
             // Acknowledge this open/refresh without consuming an older cursor or caching
             // the thread as hydrated. A subsequent selection can fetch the actual first page.
@@ -201,13 +185,19 @@ internal suspend fun CodexService.loadOlderThreadHistoryInternal(threadId: Strin
     if (!sessionReady) return
     val tid = threadId.trim().ifEmpty { return }
     val generation = connectionGeneration
+    if (tid in messageTimelineStore.trimmedHistoryThreads && tid in loadingHistory.activeThreadIds.value) {
+        loadingHistory.activeThreadIds.first { tid !in it }
+        requireHistoryConnection(generation)
+    }
+    if (tid in messageTimelineStore.trimmedHistoryThreads) syncThreadHistoryInternal(tid, force = true)
     val pageState = _threadHistoryPaginationByThread.value[tid]
     if (pageState?.initialTurnsLoaded != true) {
         syncThreadHistoryInternal(tid, force = true)
         return
     }
-    val cursor = pageState.olderCursor ?: return
-    if (cursor == JSONValue.Null || pageState.hasAuthoritativeLocalHistoryStart) return
+    val gapCursor = pageState.recentGapCursor
+    val cursor = gapCursor ?: pageState.olderCursor ?: return
+    if (cursor == JSONValue.Null || (gapCursor == null && pageState.hasAuthoritativeLocalHistoryStart)) return
     while (true) {
         val loading = _loadingOlderHistoryThreadIds.value
         if (tid in loading) return
@@ -229,11 +219,16 @@ internal suspend fun CodexService.loadOlderThreadHistoryInternal(threadId: Strin
         val messages = ThreadHistoryDecoder.decodeFromThreadRead(tid, page.threadObject(emptyMap()))
         if (messages.isNotEmpty()) {
             messageTimelineStore.mergeThreadHistory(tid, messages, olderPageBeforeTurnId = pageState.olderPageAnchorTurnId,
-                isOlderPage = true, isItemPage = page.itemPage, olderPageBeforeMessageId = pageState.olderPageAnchorMessageId,
+                isOlderPage = true, isItemPage = page.itemPage, olderPageBeforeMessageId = if (gapCursor != null) pageState.recentGapAnchor else pageState.olderPageAnchorMessageId,
                 requireCurrentRequest = ::requireCurrentOlderPage)
         }
         requireCurrentOlderPage()
-        markThreadHistoryPage(tid, page, messages.firstOrNull()?.turnId, messages.firstOrNull()?.id, initialLoad = false)
+        if (gapCursor != null) {
+            _threadHistoryPaginationByThread.update { states ->
+                if (states[tid] !== pageState) return@update states
+                states + (tid to historyPaginationAfterGap(pageState, page, messages.firstOrNull()?.id))
+            }
+        } else markThreadHistoryPage(tid, page, messages.firstOrNull()?.turnId, messages.firstOrNull()?.id, initialLoad = false)
     } catch (e: kotlinx.coroutines.CancellationException) {
         throw e
     } catch (e: Exception) {
@@ -336,6 +331,7 @@ internal suspend fun CodexService.refreshInFlightTurnStateInternal(threadId: Str
 
 internal suspend fun CodexService.catchUpThreadAfterSelectionOrReconnect(threadId: String): Boolean {
     val tid = threadId.trim().ifEmpty { return false }
+    if (threadRuntimeSelection.awaitingFirstTurn(tid, connectionGeneration)) return true
     val refreshed = refreshInFlightTurnStateInternal(tid)
     val isRunning = _runningTurnIdByThread.value.containsKey(tid) || _protectedRunningFallbackThreadIds.value.contains(tid)
     if (refreshed && isRunning) {
@@ -348,16 +344,26 @@ internal suspend fun CodexService.catchUpThreadAfterSelectionOrReconnect(threadI
             return false
         }
     }
-    return try {
-        // Resuming only restores metadata/live subscriptions; every history load still uses a bounded page.
+    val history = try {
         syncThreadHistoryInternal(tid, force = isRunning)
         true
-    } catch (e: kotlinx.coroutines.CancellationException) {
-        throw e
-    } catch (_: Exception) {
-        // syncThreadHistoryInternal recorded the original exception and leaves hydration/cursor state retryable.
+    } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+    catch (_: Exception) {
+        // History already preserves the original error and leaves its cursor retryable.
         false
     }
+    if (refreshed && !isRunning) {
+        // Read has no serviceTier. Recover idle settings after publishing the first
+        // page: opening a large conversation must not wait for this metadata resume.
+        // Serial reads also keep a partial history snapshot from racing the full settings.
+        try { ensureThreadResumedInternal(tid, force = true) }
+        catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (e: Exception) {
+            recordThreadHistoryFailure(tid, "thread/resume runtime settings", e)
+            return false
+        }
+    }
+    return history
 }
 
 internal suspend fun CodexService.refreshInactiveRunningThreadStatesInternal(limit: Int = 3) {

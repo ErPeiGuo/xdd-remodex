@@ -48,6 +48,22 @@ class RootViewModel(
     private val _reconnectUiState = MutableStateFlow(RootReconnectUiState())
     val reconnectUiState: StateFlow<RootReconnectUiState> = _reconnectUiState.asStateFlow()
 
+    private val backgroundIdle = com.remodex.mobile.core.notification.BackgroundSessionIdle(
+        scope = viewModelScope,
+        foreground = com.remodex.mobile.core.notification.AppForegroundTracker.foreground,
+        gate = com.remodex.mobile.core.notification.BackgroundSessionWork.gate,
+        onSleep = {
+            autoReconnectJob?.cancel()
+            manualReconnectJob?.cancel()
+            autoReconnectJob?.join()
+            manualReconnectJob?.join()
+            repository.sleepInBackground()
+            _reconnectUiState.value = RootReconnectUiState()
+        },
+        onWake = { lastAutoConnectAttemptMs = 0; onAppForegrounded() },
+        onFailure = { android.util.Log.e("RemodexBackground", "operation=idle-sleep stage=disconnect-and-persist", it) },
+    )
+
     init {
         viewModelScope.launch {
             repository.connectionState.collect { state ->
@@ -105,6 +121,7 @@ class RootViewModel(
     }
 
     fun onAppLaunched() {
+        if (backgroundIdle.isSleeping) return
         autoReconnectJob?.cancel()
         autoReconnectJob = viewModelScope.launch {
             restoreActiveThreadIfNeeded(allowBeforeSessionReady = true)
@@ -116,6 +133,7 @@ class RootViewModel(
     }
 
     fun catchUpAfterBackground() {
+        if (backgroundIdle.isSleeping) return
         viewModelScope.launch {
             restoreActiveThreadIfNeeded()
             refreshAfterBackground(repository) { stage, error -> android.util.Log.e("RemodexForeground", stage, error) }
@@ -123,6 +141,7 @@ class RootViewModel(
     }
 
     fun onAppForegrounded() {
+        if (backgroundIdle.isSleeping) return
         if (autoReconnectJob?.isActive == true || manualReconnectJob?.isActive == true) return
         autoReconnectJob = viewModelScope.launch {
             if (repository.isSessionReady.value) {
@@ -141,6 +160,7 @@ class RootViewModel(
     }
 
     fun reconnectSavedPairingManually() {
+        if (backgroundIdle.isSleeping) return
         val previousAuto = stopAutoReconnectForManualControl()
         if (manualReconnectJob?.isActive == true) return
         manualReconnectJob =
@@ -151,6 +171,7 @@ class RootViewModel(
     }
 
     fun wakeSavedComputerDisplay() {
+        if (backgroundIdle.isSleeping) return
         val previousAuto = stopAutoReconnectForManualControl()
         if (manualReconnectJob?.isActive == true) return
         manualReconnectJob =
@@ -186,6 +207,7 @@ class RootViewModel(
     }
 
     private suspend fun attemptAutoConnectIfNeeded(minIntervalMs: Long) {
+        if (backgroundIdle.isSleeping) return
         val snap = sessionPersistence.loadRelaySnapshot()
         val hasRelayPairing = !snap.relayUrl.isNullOrBlank() && !snap.relaySessionId.isNullOrBlank()
         if (!shouldAttemptSavedPairingReconnect(
@@ -204,6 +226,7 @@ class RootViewModel(
     }
 
     private fun scheduleAutoReconnectAfterDropIfNeeded(connectionState: ConnectionState) {
+        if (backgroundIdle.isSleeping) return
         val snap = sessionPersistence.loadRelaySnapshot()
         val hasRelayPairing = !snap.relayUrl.isNullOrBlank() && !snap.relaySessionId.isNullOrBlank()
         val bridgeWentAway = isBridgeUnavailableClose((connectionState as? ConnectionState.Error)?.relayCloseCode)
@@ -233,6 +256,7 @@ class RootViewModel(
     }
 
     private suspend fun attemptSavedPairingReconnect(attempt: RootReconnectAttempt) {
+        if (backgroundIdle.isSleeping) return
         val snap = sessionPersistence.loadRelaySnapshot()
         val hasRelayPairing = !snap.relayUrl.isNullOrBlank() && !snap.relaySessionId.isNullOrBlank()
         if (!shouldAttemptSavedPairingReconnect(

@@ -1,0 +1,14 @@
+{
+  "contextHostId": "xdd-server",
+  "hosts": [
+    {
+      "id": "xdd-server",
+      "name": "xdd-server",
+      "transport": "ssh",
+      "sshTarget": "xdd-server",
+      "nodePath": "/usr/bin/node",
+      "remoteScript": "/data/projects/xdd/xdd-remodex/phodex-bridge/bin/remodex-ai-tools.js",
+      "hostConfig": "/home/user/.config/remodex/ai-sessions.host.json"
+    }
+  ]
+}

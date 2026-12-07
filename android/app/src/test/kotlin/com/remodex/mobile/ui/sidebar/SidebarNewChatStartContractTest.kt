@@ -143,6 +143,7 @@ private class ContractRepository : CodexRepository, EmptyTrustedDeviceCodexRepos
         skillMentions: List<CodexTurnSkillMention>,
         fileMentions: List<CodexTurnMention>,
         collaborationMode: CodexCollaborationModeKind?,
+        localMessageId: String?,
     ) = error("unused")
     override suspend fun steerTurn(
         threadId: String,

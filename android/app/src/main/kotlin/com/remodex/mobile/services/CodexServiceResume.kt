@@ -22,6 +22,11 @@ internal suspend fun CodexService.ensureThreadResumedInternal(
     checkConnection()
     val tid = threadId.trim()
     if (tid.isEmpty()) return null
+    // A locally acknowledged thread/start has no saved history until turn/start.
+    // This also covers the settings read-back before the first draft is submitted.
+    if (threadRuntimeSelection.awaitingFirstTurn(tid, expectedGeneration)) {
+        return _threads.value.find { it.id == tid }
+    }
     if (!force && resumedThreadIds.contains(tid)) {
         return _threads.value.find { it.id == tid }
     }
@@ -31,6 +36,7 @@ internal suspend fun CodexService.ensureThreadResumedInternal(
         CodexThread.normalizeProjectPath(preferredProjectPath?.trim()?.takeIf { it.isNotEmpty() })
     val cwd = normalizedPreferred
     val before = executionStates.value[tid]
+    val settingsBefore = threadRuntimeSelection.snapshotVersion(tid)
     val model = modelIdentifierOverride?.trim()?.takeIf { it.isNotEmpty() }
 
     val camelParams =
@@ -69,6 +75,11 @@ internal suspend fun CodexService.ensureThreadResumedInternal(
     val decoded = CodexThread.fromJsonObject(jsonObjectFromRpc(threadEl))
     if (decoded.id != tid) throw CodexServiceError.InvalidResponse("thread/resume returned another thread")
     observeExecution(tid, threadEl.map + result.map, before, compareSnapshot = true, generation = generation)
+    // Older bridges do not attach runtimeSettings. Do not lose the native resume's
+    // top-level effort/tier, or let a delayed snapshot undo a newer settings event.
+    if (threadEl.map["runtimeSettings"]?.objectValue == null) synchronized(threadRuntimeSelection) {
+        threadRuntimeSelection.observeSnapshot(tid, runtimeSelectionForThread(tid), result.map, settingsBefore)
+    }
     val live = applyAuthoritativeProjectPathToServerThread(decoded.copy(syncState = CodexThreadSyncState.live))
     publishThreads(upsertThreadRow(_threads.value, live))
     confirmAuthoritativeProjectPathIfNeeded(tid, live.normalizedProjectPath, authoritativeProjectPathByThreadId)

@@ -109,6 +109,12 @@ subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, sta
   const activeBefore = await fs.readFile(current,'utf8');
   const refreshed = await call('refreshToken',selection(await get('1')));
   assert.equal(refreshed.status,'refreshed');
+  const refreshHistory = await call('refresh-history');
+  const refreshRecord = refreshHistory.records.find(row => row.id === refreshed.refreshOperationId);
+  assert.equal(refreshRecord.status, 'refreshed');
+  const refreshDetail = await call('refresh-history', {operationId: refreshRecord.id});
+  assert.equal(refreshDetail.record.after.credentialsChanged, true);
+  assert.ok(!JSON.stringify(refreshDetail).includes('synthetic-'));
   assert.equal(await fs.readFile(current,'utf8'),activeBefore);
   assert.ok(!(JSON.stringify(refreshed).includes('synthetic-')));
   const exported = await call('export',selection(await get('1')));

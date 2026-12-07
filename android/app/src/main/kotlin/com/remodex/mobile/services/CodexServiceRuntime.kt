@@ -76,13 +76,21 @@ private suspend fun CodexService.writeSetting(field: String, value: String?) {
             val result = sendRequestImpl("thread/settings/update", JSONValue.Obj(params))
             val settings = result.result?.objectValue?.get("runtimeSettings")?.objectValue
                 ?: throw CodexServiceError.InvalidResponse("thread/settings/update missing runtimeSettings")
-            if (connection === webSocket) applyConfirmedSettings(id, settings)
+            if (connection !== webSocket) throw CodexServiceError.Disconnected
+            applyConfirmedSettings(id, settings)
+            // An empty native update acknowledgement does not prove every requested
+            // value was applied (some providers ignore Fast). Re-read the complete
+            // owner settings before the picker finishes saving; no overrides/history.
+            ensureThreadResumedInternal(id, force = true)
         } else synchronized(threadRuntimeSelection) {
             val current = runtimeSelectionForThread(id)
             when (field) {
                 "model" -> threadRuntimeSelection.select(id, current.copy(modelId = value))
                 "effort" -> threadRuntimeSelection.select(id, current.copy(reasoningEffort = value))
-                "serviceTier" -> _selectedServiceTier.value = CodexServiceTier.entries.find { it.name == value }
+                "serviceTier" -> {
+                    _selectedServiceTier.value = CodexServiceTier.entries.find { it.name == value }
+                    if (id != null) threadRuntimeSelection.selectTier(id, value == "fast")
+                }
             }
             normalizeRuntimeSelectionsAfterModelsUpdate()
         }
@@ -133,7 +141,7 @@ internal fun CodexService.selectedReasoningEffortForThread(threadId: String): St
 
 internal fun CodexService.syncActiveThreadRuntimeSelection() = synchronized(threadRuntimeSelection) {
     val selection = runtimeSelectionForThread(_activeThreadId.value)
-    if (supportsSettingsSync) {
+    if (supportsSettingsSync || _activeThreadId.value != null) {
         _selectedServiceTier.value = if (threadRuntimeSelection.fastTier(_activeThreadId.value)) CodexServiceTier.fast else null
     }
     _selectedModelId.value = selection.modelId

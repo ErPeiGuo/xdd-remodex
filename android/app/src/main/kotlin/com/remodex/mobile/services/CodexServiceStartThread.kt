@@ -80,6 +80,12 @@ internal suspend fun CodexService.createThreadInternal(
             throw CodexServiceError.InvalidResponse("thread/start thread decode failed").also { error -> error.initCause(it) }
         }
     observeExecution(decoded.id, threadEl.map + resultObj.map, null, compareSnapshot = true, generation = generation)
+    // thread/start already subscribes the caller. Before the first turn, there may
+    // be no rollout to resume. Keep this knowledge local to the current connection.
+    threadRuntimeSelection.noteCreated(decoded.id, generation)
+    threadRuntimeSelection.observeSnapshot(decoded.id, runtimeSelectionForThread(decoded.id), resultObj.map,
+        threadRuntimeSelection.snapshotVersion(decoded.id))
+    resumedThreadIds.add(decoded.id)
     val patched = applyRequestedProjectPathForNewThread(decoded.copy(model = decoded.model ?: resolvedModel), normalizedCwd)
     CodexThread.normalizeProjectPath(normalizedCwd)?.let { projectPath ->
         beginAuthoritativeProjectPathTransition(patched.id, projectPath)
@@ -142,6 +148,7 @@ private class CodexServiceNewThreadOpenSink(
         )
 
     override suspend fun syncStartedThreadHistory(threadId: String) {
+        if (service.threadRuntimeSelection.awaitingFirstTurn(threadId, service.connectionGeneration)) return
         service.syncThreadHistoryInternal(threadId, force = true)
     }
 

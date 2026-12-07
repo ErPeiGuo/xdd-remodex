@@ -44,6 +44,12 @@ internal class WorkspaceFileTransferService(private val repository: CodexReposit
 
     // The caller owns the stream. Never aggregate the whole download in memory.
     suspend fun copyTo(info: WorkspaceFileInfo, cwd: String?, output: OutputStream, onProgress: (Long) -> Unit) {
+        com.remodex.mobile.core.notification.BackgroundSessionWork.gate.withWork {
+            copyToActive(info, cwd, output, onProgress)
+        }
+    }
+
+    private suspend fun copyToActive(info: WorkspaceFileInfo, cwd: String?, output: OutputStream, onProgress: (Long) -> Unit) {
         if (info.binaryStream) {
             val baseUrl = route()
             val row = prepare(info.path, cwd, "download", mapOf("revision" to JSONValue.Str(info.revision)))

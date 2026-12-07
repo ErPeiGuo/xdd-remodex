@@ -30,6 +30,7 @@ internal suspend fun CodexService.startTurnInternal(
     skillMentions: List<CodexTurnSkillMention> = emptyList(),
     fileMentions: List<CodexTurnMention> = emptyList(),
     collaborationMode: CodexCollaborationModeKind? = null,
+    localMessageId: String? = null,
 ) {
     val generation = connectionGeneration
     if (!sessionReady) throw CodexServiceError.Disconnected
@@ -57,7 +58,9 @@ internal suspend fun CodexService.startTurnInternal(
     }
 
     val automaticTitleSeed = automaticThreadTitleSeedIfNeeded(trimmed, readyAttachments, targetThreadId)
-    val pendingId = messageTimelineStore.appendPendingUserMessage(targetThreadId, trimmed, readyAttachments)
+    val pendingId = messageTimelineStore.appendPendingUserMessage(targetThreadId, trimmed, readyAttachments, localMessageId)
+    // A server echo can confirm delivery after the UI saw an acknowledgement failure.
+    if (messageTimelineStore.isUserMessageConfirmed(targetThreadId, pendingId)) return
 
     suspend fun sendTurnStartWithImageFallback(threadId: String): RPCMessage {
         var effectiveCollaborationMode = collaborationMode?.takeIf { supportsTurnCollaborationMode }
@@ -140,6 +143,8 @@ internal suspend fun CodexService.startTurnInternal(
         noteProtectedRunningFallback(targetThreadId, true)
         val response = startWithThreadRecovery(targetThreadId, resume = {
             if (connectionGeneration != generation) throw CodexServiceError.Disconnected
+            // A runtime rejection invalidates the locally remembered fresh subscription.
+            threadRuntimeSelection.noteMaterialized(targetThreadId)
             resumedThreadIds.remove(targetThreadId)
             ensureThreadResumedInternal(targetThreadId, force = true, expectedGeneration = generation)
         }) { sendTurnStartWithImageFallback(targetThreadId) }
@@ -246,8 +251,9 @@ suspend fun CodexService.startTurnForRepository(
     skillMentions: List<CodexTurnSkillMention> = emptyList(),
     fileMentions: List<CodexTurnMention> = emptyList(),
     collaborationMode: CodexCollaborationModeKind? = null,
+    localMessageId: String? = null,
 ) = withContext(Dispatchers.IO) {
-    startTurnInternal(threadId, userText, attachments, skillMentions, fileMentions, collaborationMode)
+    startTurnInternal(threadId, userText, attachments, skillMentions, fileMentions, collaborationMode, localMessageId)
 }
 
 internal suspend fun CodexService.steerTurnInternal(

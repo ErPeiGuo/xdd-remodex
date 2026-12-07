@@ -1,0 +1,7 @@
+{
+  "id": "xdd-server",
+  "name": "xdd-server",
+  "endpoint": "ws+unix:///home/user/.codex/app-server-control/app-server-control.sock:/",
+  "allowedRoots": ["/data/projects/xdd"],
+  "stateDir": "/home/user/.codex/remodex/ai-sessions"
+}

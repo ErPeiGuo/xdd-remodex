@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Undo
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -80,6 +81,8 @@ internal fun MessageList(
     onLoadEarlierMessages: (() -> Unit)? = null,
     commandExecutionDetailsByItemId: Map<String, CommandExecutionDetails> = emptyMap(),
     onOpenFullMessage: ((CodexMessage) -> Unit)? = null,
+    editableMessageId: String? = null,
+    onEditMessage: ((CodexMessage) -> Unit)? = null,
     onOpenPlanDetails: ((CodexMessage) -> Unit)? = null,
     onApplyPlan: ((CodexMessage) -> Unit)? = null,
     canApplyPlan: Boolean = true,
@@ -115,7 +118,14 @@ internal fun MessageList(
     messageContent: @Composable (CodexMessage) -> Unit = { msg ->
         when (msg.role) {
             CodexMessageRole.user ->
-                UserMessageBubble(message = msg, onOpenFullMessage = onOpenFullMessage)
+                Column(horizontalAlignment = Alignment.End, modifier = Modifier.fillMaxWidth()) {
+                    UserMessageBubble(message = msg, onOpenFullMessage = onOpenFullMessage)
+                    if (msg.id == editableMessageId && onEditMessage != null) {
+                        IconButton(onClick = { onEditMessage(msg) }) {
+                            Icon(Icons.Outlined.Edit, stringResource(R.string.message_edit_title), Modifier.size(18.dp))
+                        }
+                    }
+                }
             CodexMessageRole.assistant ->
                 AssistantMessageBlock(
                     message = msg,

@@ -3,8 +3,9 @@ const path = require('path');
 const { randomUUID, createHash } = require('crypto');
 const { resolveCodexHome } = require('./codex-home');
 
-const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
+const MAX_UPLOAD_BYTES = 500 * 1024 * 1024;
 const UPLOAD_CHUNK_BYTES = 256 * 1024;
+const MAX_UPLOAD_CHUNK_BYTES = 1024 * 1024;
 const UPLOAD_TTL_MS = 60 * 60 * 1000;
 const methods = new Set(['workspace/uploadBegin', 'workspace/uploadChunk', 'workspace/uploadFinish', 'workspace/uploadAbort']);
 
@@ -60,6 +61,12 @@ function createWorkspaceUploadHandler({ root = workspaceUploadRoot(), maxBytes =
         throw uploadError('invalid_upload_name', 'Invalid upload filename');
       }
       if (size != null && (!Number.isSafeInteger(size) || size < 0 || size > maxBytes)) throw uploadError('upload_too_large', `File exceeds upload limit (${maxBytes} bytes)`);
+      // Older phones only accept 256 KiB. A larger frame requires explicit capability negotiation.
+      const clientLimit = params.maxChunkBytes ?? UPLOAD_CHUNK_BYTES;
+      if (!Number.isSafeInteger(clientLimit) || clientLimit <= 0) throw uploadError('invalid_upload_limits', 'Invalid client upload chunk limit');
+      const preferredChunkBytes = size == null || size <= 8 * 1024 * 1024 ? UPLOAD_CHUNK_BYTES
+        : size <= 64 * 1024 * 1024 ? 512 * 1024 : MAX_UPLOAD_CHUNK_BYTES;
+      const chunkBytes = Math.min(preferredChunkBytes, clientLimit, MAX_UPLOAD_CHUNK_BYTES);
       if ([...sessions.values()].filter(s => !s.result).length >= 4) throw uploadError('upload_busy', 'Too many uploads are active');
       const uploadId = randomUUID();
       const directory = path.join(root, uploadId);
@@ -71,8 +78,8 @@ function createWorkspaceUploadHandler({ root = workspaceUploadRoot(), maxBytes =
         catch (cleanup) { error.suppressed = [...(error.suppressed || []), cleanup]; }
         throw error;
       }
-      sessions.set(uploadId, { directory, fileName, size, handle, offset: 0, hash: createHash('sha256'), updated: Date.now(), busy: false });
-      return { uploadId, maxBytes, chunkBytes: UPLOAD_CHUNK_BYTES };
+      sessions.set(uploadId, { directory, fileName, size, chunkBytes, handle, offset: 0, hash: createHash('sha256'), updated: Date.now(), busy: false });
+      return { uploadId, maxBytes, chunkBytes };
     }
     const state = sessions.get(params.uploadId);
     if (!state) {
@@ -99,10 +106,11 @@ function createWorkspaceUploadHandler({ root = workspaceUploadRoot(), maxBytes =
       }
       if (state.result) throw uploadError('upload_finished', 'Upload has already completed');
       const encoded = params.dataBase64;
-      if (typeof encoded !== 'string' || !encoded.length || encoded.length > 4 * Math.ceil(UPLOAD_CHUNK_BYTES / 3) || !/^[A-Za-z0-9+/]*={0,2}$/.test(encoded)) throw uploadError('invalid_upload_chunk', 'Invalid upload chunk encoding or size');
+      if (typeof encoded !== 'string' || !encoded.length || encoded.length > 4 * Math.ceil(state.chunkBytes / 3) || !/^[A-Za-z0-9+/]*={0,2}$/.test(encoded)) throw uploadError('invalid_upload_chunk', 'Invalid upload chunk encoding or size');
       const data = Buffer.from(encoded, 'base64');
+      if (!data.length || data.length > state.chunkBytes) throw uploadError('invalid_upload_chunk', 'Upload chunk exceeds negotiated size or is empty');
       const sha256 = createHash('sha256').update(data).digest('hex');
-      if (!data.length || data.length > UPLOAD_CHUNK_BYTES || data.toString('base64') !== encoded || params.sha256 !== sha256) throw uploadError('upload_checksum_mismatch', 'Upload chunk checksum does not match');
+      if (data.toString('base64') !== encoded || params.sha256 !== sha256) throw uploadError('upload_checksum_mismatch', 'Upload chunk checksum does not match');
       if (state.last?.offset === params.offset && state.last.sha256 === sha256) return { nextOffset: state.offset };
       if (params.offset !== state.offset) throw uploadError('upload_offset_mismatch', 'Upload offset does not match');
       if (state.offset + data.length > maxBytes || (state.size != null && state.offset + data.length > state.size)) throw uploadError('upload_too_large', 'Upload exceeds its declared size or the file limit');

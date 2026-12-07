@@ -10,7 +10,7 @@ const { createHash } = require("crypto");
 const os = require("os");
 const path = require("path");
 const { promisify, TextDecoder } = require("util");
-const { resolveCodexGeneratedImagesRoot } = require("./codex-home");
+const { resolveCodexGeneratedImagesRoot, resolveCodexHome } = require("./codex-home");
 const { gitStatus } = require("./git-handler");
 const {
   workspaceCheckpointCapture,
@@ -295,6 +295,8 @@ async function workspaceReadFile(params) {
 }
 
 async function resolveReadableAttachmentPath(params, requested) {
+  const desktopAttachment = await resolveDesktopAttachment(requested);
+  if (desktopAttachment) return desktopAttachment;
   const uploadRoot = workspaceUploadRoot();
   if (isCompletedUploadPath(uploadRoot, requested)) {
     try {
@@ -309,6 +311,24 @@ async function resolveReadableAttachmentPath(params, requested) {
   const resolved = await resolveWorkspaceTextFilePath(cwd, requested, root);
   if (!resolved) throw workspaceError('file_not_found', 'The file no longer exists on this computer.');
   if (!root || !isPathInside(resolved, root)) throw workspaceError('file_path_not_allowed', 'Only files in the current workspace or completed uploads can be read.');
+  return resolved;
+}
+
+// Desktop attachments are host-owned files, independent of a thread's cwd.
+// Check both the supplied path and its resolved target to reject symlink escapes.
+async function resolveDesktopAttachment(requested) {
+  const root = path.join(resolveCodexHome(), "attachments");
+  if (!path.isAbsolute(requested) || !isPathInside(path.resolve(requested), root)) return null;
+  let realRoot, resolved;
+  try {
+    [realRoot, resolved] = await Promise.all([fs.promises.realpath(root), fs.promises.realpath(requested)]);
+  } catch (cause) {
+    if (cause.code !== "ENOENT") throw cause;
+    throw Object.assign(workspaceError("file_not_found", "The attachment no longer exists on this computer."), { cause });
+  }
+  if (!isPathInside(resolved, realRoot)) {
+    throw workspaceError("file_path_not_allowed", "The attachment must stay inside the Codex attachments directory.");
+  }
   return resolved;
 }
 
@@ -331,7 +351,8 @@ async function workspaceReadImage(params) {
     throw workspaceError("missing_image_path", "The request must include an image path.");
   }
 
-  const cwd = firstNonEmptyString([params.cwd, params.currentWorkingDirectory])
+  const desktopAttachment = await resolveDesktopAttachment(requestedPath);
+  const cwd = !desktopAttachment && firstNonEmptyString([params.cwd, params.currentWorkingDirectory])
     ? await resolveWorkspaceCwd(params)
     : null;
   const imagePath = path.isAbsolute(requestedPath)
@@ -354,7 +375,8 @@ async function workspaceReadImage(params) {
     realpathOrNull(workspaceUploadRoot()),
   ]);
   const isAllowed =
-    (realWorkspaceRoot && isPathInside(realImagePath, realWorkspaceRoot))
+    desktopAttachment
+    || (realWorkspaceRoot && isPathInside(realImagePath, realWorkspaceRoot))
     || (realGeneratedImagesRoot && isPathInside(realImagePath, realGeneratedImagesRoot))
     || (realUploadRoot && isCompletedUploadPath(realUploadRoot, realImagePath))
     || realTempRoots.some((tempRoot) => isPathInside(realImagePath, tempRoot));

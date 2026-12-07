@@ -11,6 +11,43 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class ThreadRuntimeSelectionTest {
+    private fun fields(json: String) = Json.parseToJsonElement(json).jsonObject.toRpcObject()
+
+    @Test fun nativeResumeRestoresEffortAndFastTogetherAndKeepsConversationsIsolated() {
+        val state = selection()
+        val before = state.snapshotVersion("a")
+        state.observeSnapshot("a", ThreadModelSelection("old", "medium"), fields(
+            """{"model":"gpt-6-astra","reasoningEffort":"ultra","serviceTier":"priority"}"""), before)
+        assertEquals(ThreadModelSelection("gpt-6-astra", "ultra"), state.resolve("a", threads, models))
+        assertEquals(true, state.fastTier("a"))
+        assertEquals(false, state.hasTier("b"))
+        state.observeSnapshot("b", ThreadModelSelection("gpt-6.1-sol", "high"), fields(
+            """{"model":"gpt-6.1-sol","reasoningEffort":null,"serviceTier":null}"""), state.snapshotVersion("b"))
+        assertEquals(null, state.resolve("b", threads, models).reasoningEffort)
+        assertEquals(false, state.fastTier("b"))
+        assertEquals(true, state.fastTier("a"))
+    }
+
+    @Test fun lateResumeCannotUndoDesktopNotificationOrPhoneEdit() {
+        val state = selection()
+        val initial = state.snapshotVersion("a")
+        state.confirm("a", ThreadModelSelection("old", "low"), fields(
+            """{"epoch":"owner","revision":3,"updatedAt":3,"model":"gpt-6-astra","reasoningEffort":"ultra","serviceTier":"priority"}"""))
+        assertEquals(false, state.observeSnapshot("a", ThreadModelSelection("old", "low"), fields(
+            """{"model":"gpt-6.1-sol","reasoningEffort":"low","serviceTier":null}"""), initial))
+        assertEquals("ultra", state.resolve("a", threads, models).reasoningEffort)
+        val next = state.snapshotVersion("a")
+        state.selectTier("a", false)
+        assertEquals(false, state.observeSnapshot("a", ThreadModelSelection("old", "low"), fields(
+            """{"serviceTier":"priority"}"""), next))
+        assertEquals(false, state.fastTier("a"))
+    }
+
+    @Test fun persistedDesktopEffortIsNotReplacedByAnOlderModelCatalogDefault() {
+        val choices = models.map { it.copy(supportedReasoningEfforts = listOf(CodexReasoningEffortOption("high", "")),
+            defaultReasoningEffort = "high") }
+        assertEquals("ultra", selection().resolve("a", listOf(CodexThread("a", model = "gpt-6-astra", reasoningEffort = "ultra")), choices).reasoningEffort)
+    }
     private val models = listOf(
         CodexModelOption("sol-id", "gpt-6.1-sol", "Sol", "", true, emptyList(), null),
         CodexModelOption("astra-id", "gpt-6-astra", "Astra", "", false, emptyList(), null),

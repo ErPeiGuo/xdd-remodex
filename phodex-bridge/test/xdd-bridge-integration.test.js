@@ -219,7 +219,7 @@ test("cold account requests share initialization with background maintenance and
   assert.equal((await waitForMessage(replies,m=>m.id==="profiles")).error.data.errorCode,"AUTH_PROFILES_UNAVAILABLE");
 });
 
-function loadBridgeWithTestDoubles({ createCodexTransportImpl }) {
+function loadBridgeWithTestDoubles({ createCodexTransportImpl, secureTransportImpl = createPlaintextSecureTransport }) {
   const bridgePath = require.resolve("../src/bridge");
   const originalLoad = Module._load;
   delete require.cache[bridgePath];
@@ -228,7 +228,7 @@ function loadBridgeWithTestDoubles({ createCodexTransportImpl }) {
       return { createCodexTransport: createCodexTransportImpl };
     }
     if (parent?.filename === bridgePath && request === "./secure-transport") {
-      return { createBridgeSecureTransport: createPlaintextSecureTransport };
+      return { createBridgeSecureTransport: secureTransportImpl };
     }
     if (parent?.filename === bridgePath && request === "./secure-device-state") {
       return createSecureDeviceStateDouble();
@@ -470,6 +470,11 @@ test("authorization RPCs reach the bundled service through the normal bridge rou
   assert.equal((await rpc('check',selected)).result.credentialValidity,'not_verified');
   assert.equal((await rpc('status')).result.profiles[0].active,false);
   assert.equal((await rpc('refreshToken',{...selected,revision:'0:0'})).error.data.errorCode,'PROFILE_CHANGED');
+  const history = (await rpc('refresh-history')).result;
+  assert.equal(history.records[0].errorCode, 'PROFILE_CHANGED');
+  const detail = (await rpc('refresh-history', {operationId: history.records[0].id})).result.record;
+  assert.equal(detail.diagnostic.code, 'PROFILE_CHANGED');
+  assert.equal(detail.status, 'failed');
   assert.equal((await rpc('import',{...selected,sourcePath:path.join(home,'auth.json')})).error.data.errorCode,'IMPORT_SOURCE_NOT_ALLOWED');
   const exported=await rpc('export',selected);
   assert.ok(exported.result.path.startsWith(path.join(home,'auth-profiles','maintenance')));
@@ -507,4 +512,81 @@ test("paired host metrics come from the bridge before any Codex initialization",
   assert.equal(error.data.stage, method);
   assert.equal(error.data.diagnostic.type, "TypeError");
   assert.equal(codex.sent.some(request => request.method === method), false);
+});
+
+test('paired message editor uses native revert and preserves upstream rejection diagnostics', async t => {
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'remodex-edit-router-'));
+  const previous=process.env.REMODEX_DEVICE_STATE_DIR;
+  process.env.REMODEX_DEVICE_STATE_DIR=root;
+  const relay=new WebSocket.Server({port:0});await new Promise(r=>relay.once('listening',r));
+  let socket,bridge,fake,rejectStart=true;
+  let turns=[{id:'old',status:'completed'},{id:'latest',status:'completed'}];
+  const replies=[],mutations=[];
+  relay.on('connection',s=>{socket=s;s.on('message',v=>replies.push(JSON.parse(v.toString())));});
+  const {startBridge}=loadBridgeWithTestDoubles({createCodexTransportImpl(){
+    fake=createFakeCodexTransport();const send=fake.send.bind(fake);
+    fake.send=raw=>{send(raw);const m=JSON.parse(raw);let result;
+      if(m.method==='initialize')result={userAgent:'edit-fixture'};
+      if(m.method==='thread/resume')result={thread:{id:'thread'},model:'fixture-model',reasoningEffort:'medium'};
+      if(m.method==='thread/queue/list')result={data:[]};
+      if(m.method==='thread/turns/list')result={data:turns.slice().reverse()};
+      if(m.method==='thread/items/list')result={data:[{item:{type:'userMessage',id:'user-'+m.params.turnId,content:[{type:'text',text:'original',text_elements:[]}]}}]};
+      if(m.method==='thread/revert'){mutations.push(m.method);turns=turns.filter(t=>t.id!=='latest');result={thread:{id:'thread'}};fake.emitMessage({method:'thread/reverted',params:{threadId:'thread'}});}
+      if(m.method==='turn/start'){
+        mutations.push(m.method);
+        if(rejectStart){fake.emitMessage({id:m.id,error:{code:-32602,message:'fixture model denied',data:{reason:'model_denied'}}});return;}
+        assert.equal(m.params.input[0].text,'corrected');assert.equal(m.params.model,'fixture-model');result={turn:{id:'replacement'}};
+      }
+      if(result)fake.emitMessage({id:m.id,result});
+    };return fake;
+  }});
+  t.after(()=>{bridge?.stop();socket?.close();relay.close();if(previous===undefined)delete process.env.REMODEX_DEVICE_STATE_DIR;else process.env.REMODEX_DEVICE_STATE_DIR=previous;fs.rmSync(root,{recursive:true,force:true});});
+  bridge=startBridge({printPairingQr:false,config:{relayUrl:'ws://127.0.0.1:'+relay.address().port,pushServiceUrl:'',refreshEnabled:false,keepMacAwakeEnabled:false,codexEndpoint:'ws+unix:///tmp/edit-fixture.sock:/',desktopIpcSocketPath:''}});
+  await waitFor(()=>socket?.readyState===WebSocket.OPEN);
+  socket.send(JSON.stringify({id:'edit-init',method:'initialize',params:{clientInfo:{name:'codexmobile_android'}}}));
+  await waitForMessage(replies,m=>m.id==='edit-init');
+  socket.send(JSON.stringify({id:'prepare-edit',method:'remodex/message/prepareEdit',params:{threadId:'thread',turnId:'latest',itemId:'user-latest'}}));
+  const prepared=await waitForMessage(replies,m=>m.id==='prepare-edit');assert.deepEqual(prepared.result.texts,['original']);
+  const params={...prepared.result,texts:['corrected'],requestId:require('node:crypto').randomUUID()};
+  socket.send(JSON.stringify({id:'submit-edit',method:'remodex/message/editResend',params}));
+  const rejected=await waitForMessage(replies,m=>m.id==='submit-edit');
+  assert.equal(rejected.error.code,-32602);assert.equal(rejected.error.data.stage,'reverted');
+  assert.equal(rejected.error.data.reason,'model_denied');assert.match(JSON.stringify(rejected.error.data.diagnostic),/fixture model denied/);
+  assert(replies.some(m=>m.method==='thread/reverted'&&m.params.beforeTurnId==='latest'));
+  rejectStart=false;
+  socket.send(JSON.stringify({id:'retry-edit',method:'remodex/message/editResend',params}));
+  assert.equal((await waitForMessage(replies,m=>m.id==='retry-edit')).result.status,'accepted');
+  assert.deepEqual(mutations,['thread/revert','turn/start','turn/start']);
+});
+
+
+test('phone catalog sync uses authenticated bridge identity and never reaches Codex', async t => {
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'remodex-phone-catalog-'));
+  const previous=process.env.REMODEX_DEVICE_STATE_DIR;
+  process.env.REMODEX_DEVICE_STATE_DIR=root;
+  const relay=new WebSocket.Server({port:0});await new Promise(r=>relay.once('listening',r));
+  let socket,bridge,handshake;
+  const replies=[],fake=createFakeCodexTransport();
+  relay.on('connection',s=>{socket=s;s.on('message',v=>replies.push(JSON.parse(v.toString())));});
+  const {startBridge}=loadBridgeWithTestDoubles({createCodexTransportImpl:()=>fake,
+    secureTransportImpl(options){handshake=()=>options.onSecureSessionReady({phoneDeviceId:'fixture-phone',handshakeMode:'resume',keyEpoch:1});return createPlaintextSecureTransport();}});
+  t.after(()=>{bridge?.stop();socket?.close();relay.close();
+    if(previous===undefined)delete process.env.REMODEX_DEVICE_STATE_DIR;else process.env.REMODEX_DEVICE_STATE_DIR=previous;
+    fs.rmSync(root,{recursive:true,force:true});});
+  bridge=startBridge({printPairingQr:false,config:{relayUrl:`ws://127.0.0.1:${relay.address().port}`,
+    pushServiceUrl:'',keepMacAwakeEnabled:false,refreshEnabled:false,codexEndpoint:'ws+unix:///fixture.sock:/'}});
+  await waitFor(()=>socket?.readyState===WebSocket.OPEN);
+  const method='remodex/aiSessions/catalog/sync',params={version:1,currentDeviceId:'mac-test',devices:[{deviceId:'mac-test',name:'当前电脑'}]};
+  socket.send(JSON.stringify({id:'not-ready',method,params}));
+  assert.equal((await waitForMessage(replies,r=>r.id==='not-ready')).error.data.diagnostic.code,'PHONE_NOT_CONNECTED');
+  handshake();socket.send(JSON.stringify({id:'sync',method,params}));
+  assert.equal((await waitForMessage(replies,r=>r.id==='sync')).result.currentDeviceId,'mac-test');
+  const file=path.join(root,'ai-service-catalog.json');
+  assert.equal(JSON.parse(fs.readFileSync(file)).connected,true);
+  socket.send(JSON.stringify({id:'wrong',method,params:{...params,currentDeviceId:'different'}}));
+  const error=(await waitForMessage(replies,r=>r.id==='wrong')).error;
+  assert.equal(error.data.stage,method);assert.equal(error.data.diagnostic.code,'HOST_ID_MISMATCH');
+  socket.send(JSON.stringify({method:'remodex/aiSessions/catalog/clear'}));
+  await waitFor(()=>JSON.parse(fs.readFileSync(file)).connected===false);
+  assert(!fake.sent.some(r=>r.method?.startsWith('remodex/aiSessions/')));
 });

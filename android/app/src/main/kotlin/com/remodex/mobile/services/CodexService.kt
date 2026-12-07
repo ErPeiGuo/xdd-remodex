@@ -62,6 +62,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
@@ -378,6 +379,24 @@ class CodexService(
             saveMessages = { messages ->
                 timelinePersistenceWriter.submit(messages, resolvedMacScopedPersistenceDeviceId())
             },
+            onHistoryTrimmed = { ids ->
+                hydratedThreadIds.removeAll(ids)
+                _threadHistoryPaginationByThread.update { states ->
+                    states + ids.associateWith {
+                        ThreadHistoryPaginationState(requiresHistoryReload = true,
+                            initialLoadRevision = historyLoadRevision.incrementAndGet())
+                    }
+                }
+                // Re-establish just the newest page's cursor before the next upward gesture.
+                // Inactive threads remain evicted until selected; never walk older pages here.
+                _activeThreadId.value?.takeIf { it in ids && sessionReady }?.let { id ->
+                    scope.launch {
+                        try { syncThreadHistoryInternal(id, force = true) }
+                        catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+                        catch (_: Exception) { /* syncThreadHistoryInternal records the stage and original failure. */ }
+                    }
+                }
+            },
         )
     internal val commandExecutionDetailsStore = CommandExecutionDetailsStore()
 
@@ -435,6 +454,7 @@ class CodexService(
 
     init {
         initializeTrustedDeviceState()
+        scope.launch { syncAiServiceCatalog() }
         normalizedCurrentTrustedMacDeviceId()?.let { deviceId ->
             loadMacScopedLocalState(deviceId)
             loadMacScopedDefaultsState(deviceId)
@@ -475,6 +495,7 @@ class CodexService(
      */
     @Volatile
     internal var testRpcRequestHandler: (suspend (String, JSONValue?) -> RPCMessage)? = null
+    internal val historyReversions = java.util.concurrent.ConcurrentHashMap<String, Set<String>>()
     internal val sourceReplacements = java.util.concurrent.ConcurrentHashMap<String, Long>()
     internal val latestCatalogEvents = java.util.concurrent.ConcurrentHashMap<String, Long>()
     internal val hostEventSequence = java.util.concurrent.atomic.AtomicLong()
@@ -590,6 +611,7 @@ class CodexService(
         val th = threadId.trim()
         val t = turnId.trim()
         if (th.isEmpty() || t.isEmpty()) return
+        threadRuntimeSelection.noteMaterialized(th)
         synchronized(runningTurnStateLock) {
             threadStatusRefreshGuard.changed(th)
             _runningTurnIdByThread.value = _runningTurnIdByThread.value + (th to t)
@@ -626,6 +648,13 @@ class CodexService(
     ) = connectImpl(serverUrl, token, role)
 
     override suspend fun disconnect() = disconnectImpl()
+
+    override suspend fun sleepInBackground() = withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+        disconnectImpl(preservePresentationState = true)
+        messageTimelineStore.retainHistoryWindow(null, reading = false)
+        commandExecutionDetailsStore.clear()
+        timelinePersistenceWriter.saveNow(messagesByThread.value, resolvedMacScopedPersistenceDeviceId())
+    }
 
     override suspend fun resolveReconnectSnapshot(
         snapshot: com.remodex.mobile.core.persistence.RelaySessionSnapshot,
@@ -703,8 +732,26 @@ class CodexService(
         loadOlderThreadHistoryInternal(threadId)
     }
 
+    override suspend fun retainHistoryWindow(threadId: String, reading: Boolean, readerId: String?) = withContext(Dispatchers.Default) {
+        if (_activeThreadId.value == threadId) messageTimelineStore.retainHistoryWindow(threadId, reading, readerId)
+    }
+
+    override suspend fun releaseHistoryWindow(threadId: String, readerId: String) = withContext(Dispatchers.Default) {
+        messageTimelineStore.releaseHistoryWindow(threadId, readerId)
+    }
+
     override suspend fun refreshConversation(threadId: String) = withContext(Dispatchers.IO) {
         refreshConversationInternal(threadId)
+    }
+
+    override suspend fun reconcileEditedConversation(threadId: String, removedTurnId: String) = withContext(Dispatchers.IO) {
+        // An acknowledgement can arrive after reconnect, when the native notification was missed.
+        if (!sessionReady) throw CodexServiceError.Disconnected
+        loadingHistory.remove(threadId)
+        hydratedThreadIds.remove(threadId)
+        _threadHistoryPaginationByThread.value = _threadHistoryPaginationByThread.value - threadId
+        messageTimelineStore.removeTurnMessages(threadId, removedTurnId)
+        syncThreadHistoryInternal(threadId, force = true, replaceInFlight = true)
     }
 
     override suspend fun refreshRateLimits() = refreshRateLimitsForRepository()
@@ -829,9 +876,16 @@ class CodexService(
         composerText: String?,
         files: List<CodexFileAttachment>,
     ) = withContext(Dispatchers.IO) {
+        if (deviceId == currentTrustedMacDeviceId.value &&
+            messageTimelineStore.isUserMessageConfirmed(threadId, requestId)) return@withContext
         hostQueue.enqueue(requireNotNull(deviceId) { "No paired queue device" }, threadId,
             QueuedTurnDraft(requestId, text, attachments, skillMentions,
                 fileMentions, collaborationMode, composerText, files))
+        // A retry may move into the durable queue while another turn is running.
+        // Only retire its exact failed bubble after staging succeeds on this device.
+        if (deviceId == currentTrustedMacDeviceId.value) {
+            messageTimelineStore.discardFailedUserMessage(threadId, requestId)
+        }
     }
 
     override val queueErrors = hostQueue.errors.asStateFlow()
@@ -848,7 +902,8 @@ class CodexService(
         skillMentions: List<CodexTurnSkillMention>,
         fileMentions: List<CodexTurnMention>,
         collaborationMode: CodexCollaborationModeKind?,
-    ) = startTurnForRepository(threadId, text, attachments, skillMentions, fileMentions, collaborationMode)
+        localMessageId: String?,
+    ) = startTurnForRepository(threadId, text, attachments, skillMentions, fileMentions, collaborationMode, localMessageId)
 
     override suspend fun steerTurn(
         threadId: String,

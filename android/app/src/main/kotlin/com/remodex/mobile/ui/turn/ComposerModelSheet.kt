@@ -7,10 +7,13 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
@@ -36,11 +39,19 @@ internal fun ComposerModelSheet(
     val tiers = runtime.serviceTier
     val fast = tiers.options.firstOrNull { it.id == "fast" }
     val normal = tiers.options.firstOrNull { it.id == TURN_COMPOSER_RUNTIME_AUTO_ID }
+    // Size the viewport from the window, not the sheet's changing measured height.
+    // Stable bounds keep LazyColumn from repeatedly measuring while the sheet moves.
+    val windowHeight = LocalConfiguration.current.screenHeightDp.dp
+    val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+    val pinControls = windowHeight >= 480.dp * fontScale
+    val listHeight = minOf(264.dp, windowHeight * .34f)
     ChatDetailSheet(
-        title = stringResource(R.string.composer_picker_title),
+        title = stringResource(R.string.composer_model_list_title),
         onDismiss = onDismiss,
         action = {
-            if (saving) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+            Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) {
+                if (saving) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+            }
         },
     ) {
         if (error != null) {
@@ -48,7 +59,7 @@ internal fun ComposerModelSheet(
                 style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
         }
         val adjustments: @Composable () -> Unit = {
-            HorizontalDivider(Modifier.padding(horizontal = 20.dp))
+            HorizontalDivider(Modifier.padding(horizontal = 20.dp), color = MaterialTheme.colorScheme.outlineVariant)
             if (fast != null && normal != null) {
                 val checked = tiers.selected.id == fast.id
                 val target = if (checked) normal else fast
@@ -67,17 +78,12 @@ internal fun ComposerModelSheet(
                     pendingEffort, onSelectEffort)
             }
         }
-        BoxWithConstraints(Modifier.fillMaxWidth()) {
-            // Keep the model list reachable even with a narrow landscape window or large text.
-            val pinControls = maxHeight >= 240.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
-            val listHeightLimit = minOf(180.dp, maxHeight * 0.45f)
             Column(Modifier.fillMaxWidth()) {
                 LazyColumn(
                     state = listState,
-                    modifier = Modifier.weight(1f, fill = false).then(
-                        if (pinControls) Modifier.heightIn(max = listHeightLimit) else Modifier
-                    ),
-                    contentPadding = PaddingValues(bottom = if (pinControls) 4.dp else 12.dp),
+                    modifier = if (pinControls) Modifier.fillMaxWidth().heightIn(max = listHeight)
+                        else Modifier.fillMaxWidth().weight(1f, fill = false),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                 ) {
                     if (model.selected.enabled && selectedIndex < 0) item {
                         Text(stringResource(R.string.composer_current_model, model.selected.label),
@@ -91,14 +97,13 @@ internal fun ComposerModelSheet(
                             onSelect = onSelectModel,
                         )
                     }
-                    if (!pinControls) item { adjustments() }
+                    if (!pinControls) item(key = "runtime-adjustments", contentType = "controls") { adjustments() }
                 }
                 if (pinControls) {
                     adjustments()
                     Spacer(Modifier.height(8.dp))
                 }
             }
-        }
     }
 }
 
@@ -109,26 +114,29 @@ private fun ModelChoiceRow(
     enabled: Boolean,
     onSelect: (TurnComposerRuntimeOption) -> Unit,
 ) {
-    Row(
-        modifier = Modifier.fillMaxWidth()
-            .selectable(selected = selected, enabled = enabled, role = Role.RadioButton) {
-                if (!selected) onSelect(option)
-            }
-            .heightIn(min = 48.dp)
-            .padding(horizontal = 20.dp, vertical = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    Surface(shape = MaterialTheme.shapes.medium,
+        color = if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface,
+        contentColor = if (selected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurface,
     ) {
-        Column(Modifier.weight(1f)) {
-            Text(option.label, style = MaterialTheme.typography.bodyLarge)
-            option.detail?.let { detail ->
-                Text(detail, style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-        }
-        if (option.id != TURN_COMPOSER_RUNTIME_AUTO_ID) {
-            RadioButton(selected, onClick = null, enabled = enabled)
-        }
+        ListItem(
+            modifier = Modifier.selectable(selected, enabled = enabled, role = Role.RadioButton) {
+                if (!selected) onSelect(option)
+            },
+            headlineContent = {
+                Text(option.label, style = MaterialTheme.typography.bodyLarge,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+            },
+            trailingContent = {
+                Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
+                    if (selected) Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(20.dp))
+                }
+            },
+            colors = ListItemDefaults.colors(
+                containerColor = androidx.compose.ui.graphics.Color.Transparent,
+                headlineColor = if (!enabled) MaterialTheme.colorScheme.onSurface.copy(alpha = .38f)
+                    else if (selected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurface,
+                trailingIconColor = if (selected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+            ),
+        )
     }
 }

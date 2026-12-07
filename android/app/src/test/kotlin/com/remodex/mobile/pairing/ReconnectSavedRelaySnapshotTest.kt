@@ -277,6 +277,7 @@ private class ReconnectTrackingRepository : CodexRepository, EmptyTrustedDeviceC
         skillMentions: List<com.remodex.mobile.core.model.CodexTurnSkillMention>,
         fileMentions: List<com.remodex.mobile.core.model.CodexTurnMention>,
         collaborationMode: CodexCollaborationModeKind?,
+        localMessageId: String?,
     ) = error("unused")
     override suspend fun steerTurn(
         threadId: String,

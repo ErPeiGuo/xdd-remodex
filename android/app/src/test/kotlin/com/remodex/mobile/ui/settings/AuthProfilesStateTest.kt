@@ -94,7 +94,7 @@ class AuthProfilesStateTest {
     }
 
     private fun managedList() = JSONValue.Obj(list().map + mapOf("managedBy" to JSONValue.Str("remodex"),
-        "supportsImportExport" to JSONValue.Bool(true)))
+        "supportsImportExport" to JSONValue.Bool(true), "supportsValidatedImport" to JSONValue.Bool(true)))
     private fun managedStatus(row: JSONValue = profile) = JSONValue.Obj(mapOf(
         "managedBy" to JSONValue.Str("remodex"),
         "activeMaintenance" to JSONValue.Obj(mapOf("status" to JSONValue.Str("already_attempted_today"),
@@ -203,7 +203,7 @@ class AuthProfilesStateTest {
     }
 
     @Test fun importUsesProtectedUploadAndExactRevisionBeforeReloadingStatus() = runTest {
-        val payload = "synthetic-credential-file".toByteArray()
+        val payload = """{"auth_mode":"chatgpt","tokens":{"access_token":"synthetic-access","refresh_token":"synthetic-refresh","account_id":"test"}}""".toByteArray()
         val digest = java.security.MessageDigest.getInstance("SHA-256").digest(payload).joinToString("") { "%02x".format(it) }
         var committed = false
         val updated = JSONValue.Obj(profile.map + ("revision" to JSONValue.Str("2:201")))
@@ -222,7 +222,7 @@ class AuthProfilesStateTest {
                     assertEquals("1:200", p["revision"]?.stringValue)
                     assertEquals("/home/remodex_uploads/test/auth.json", p["sourcePath"]?.stringValue)
                     committed = true
-                    JSONValue.Obj(mapOf("status" to JSONValue.Str("imported"), "profile" to JSONValue.Str("1")))
+                    JSONValue.Obj(mapOf("status" to JSONValue.Str("imported"), "profile" to JSONValue.Str("1"), "validated" to JSONValue.Bool(true)))
                 }
                 else -> error(method)
             }
@@ -265,8 +265,14 @@ class AuthProfilesStateTest {
                 "fileName" to JSONValue.Str("auth.json"), "byteLength" to JSONValue.NumLong(200), "revision" to JSONValue.Str("a".repeat(64))))
             else -> error("Unexpected request: $method")
         } })
-        state.refresh(); state.refreshToken(state.profiles.single())
+        state.refresh()
+        assertEquals("failed", state.management!!.entries.single().result)
+        state.refreshToken(state.profiles.single())
         assertEquals("2:200", state.management!!.entries.single().profile.revision)
+        assertEquals("refreshed", state.management!!.entries.single().result)
+        assertNull(state.management!!.entries.single().diagnostic)
+        assertNull(state.management!!.entries.single().reason)
+        assertFalse(state.management!!.entries.single().refreshRevoked)
         var saved = false
         state.exportFile(state.management!!.entries.single().profile) { _, info, cwd ->
             assertEquals("/private/export", cwd)
@@ -277,11 +283,58 @@ class AuthProfilesStateTest {
         assertTrue(saved)
         assertEquals("export:1", state.result("file:1")?.operation)
     }
+
+    @Test fun refreshFailureOrMismatchedReceiptRetainsMaintenanceEvidence() = runTest {
+        val rejection = CodexServiceError.RpcFailure(RPCError(-32000, "refresh denied"))
+        for (mismatch in listOf(false, true)) {
+            val state = AuthProfilesState(repo { method, _ -> when (method.substringAfterLast('/')) {
+                "list" -> JSONValue.Obj(managedList().map + ("supportsTokenRefresh" to JSONValue.Bool(true)))
+                "status" -> managedStatus()
+                "refreshToken" -> if (!mismatch) throw rejection else JSONValue.Obj(mapOf(
+                    "profile" to JSONValue.Str("1"), "status" to JSONValue.Str("refreshed"),
+                    "profileInfo" to JSONValue.Obj(profile.map + ("id" to JSONValue.Str("2")))))
+                else -> error(method)
+            } })
+            state.refresh()
+            val before = state.management!!.entries.single()
+            state.refreshToken(state.profiles.single())
+            assertEquals(before, state.management!!.entries.single())
+            assertNotNull(state.failure)
+            if (!mismatch) assertSame(rejection, state.result("refreshToken:1")?.error)
+            assertNull(state.lastRefreshed)
+        }
+    }
+
+    @Test fun successfulRefreshOnlyClearsTheSelectedMaintenanceFailure() = runTest {
+        val quotaError = CodexServiceError.RpcFailure(RPCError(-32000, "quota unavailable"))
+        val status = managedStatus()
+        val first = status.map.getValue("profiles").arrayValue!!.single().objectValue!!
+        val second = JSONValue.Obj(first + ("id" to JSONValue.Str("2")))
+        val state = AuthProfilesState(repo { method, _ -> when (method.substringAfterLast('/')) {
+            "list" -> JSONValue.Obj(managedList().map + ("supportsTokenRefresh" to JSONValue.Bool(true)))
+            "status" -> JSONValue.Obj(status.map + ("profiles" to JSONValue.Arr(listOf(JSONValue.Obj(first), second))))
+            "query" -> throw quotaError
+            "refreshToken" -> JSONValue.Obj(mapOf("profile" to JSONValue.Str("1"),
+                "status" to JSONValue.Str("refreshed"), "profileInfo" to profile))
+            else -> error(method)
+        } })
+        state.refresh()
+        val other = state.management!!.entries.last()
+        val activeDiagnostic = state.management!!.activeDiagnostic
+        state.query(state.profiles.first { it.id == "1" })
+        state.refreshToken(state.profiles.first { it.id == "1" })
+        assertNull(state.failure)
+        assertEquals("refreshed", state.management!!.entries.first().result)
+        assertEquals(other, state.management!!.entries.last())
+        assertEquals(activeDiagnostic, state.management!!.activeDiagnostic)
+        assertSame(quotaError, state.result("query:1")?.error)
+    }
     private val profile = JSONValue.Obj(mapOf("id" to JSONValue.Str("1"), "path" to JSONValue.Str("/profiles/1/auth.json"),
         "revision" to JSONValue.Str("1:200"), "accessExpiresAt" to JSONValue.Str("2026-11-22T01:20:26Z"),
         "accessIssuedAt" to JSONValue.Str("2026-11-12T01:20:26Z"), "tokens" to JSONValue.Str("must-not-display")))
     private fun repo(handler: (String, JSONValue?) -> JSONValue): CodexRepository = Proxy.newProxyInstance(
         CodexRepository::class.java.classLoader, arrayOf(CodexRepository::class.java)) { _, method, args ->
+        if (method.name == "getCurrentTrustedMacDeviceId") return@newProxyInstance kotlinx.coroutines.flow.MutableStateFlow<String?>("test-host")
         check(method.name == "sendRequest")
         try { RPCMessage(result = handler(args[0] as String, args[1] as JSONValue?)) }
         catch (error: Exception) {

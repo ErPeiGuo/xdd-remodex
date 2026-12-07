@@ -62,6 +62,19 @@ the queued revisions. Switching writes the target authorization only at this
 point. Restart success requires a passive account check against the connected
 runtime. A running process or a changed file alone is insufficient evidence.
 
+An absent exported token is an **unconfirmed identity**, not an account mismatch.
+When the old account cannot expose a token (for example, Codex has cached a
+permanent refresh rejection), an explicitly requested switch may continue only
+after the live `config/read` confirms file storage in this exact Codex home and
+the process owner and queued file revisions are rechecked. External-token,
+keyring, automatic/unknown storage and ambiguous home configurations do not take
+this recovery path. RPC failures retain their original diagnosis; a positively
+different account still blocks the switch. Restart records include `sourceIdentity`
+and `targetIdentity` observations without credentials. Missing identity after
+restart returns `RESTART_ACCOUNT_UNCONFIRMED` and retains recovery evidence;
+only a confirmed target can be reported ready. Reads never force token refresh,
+although Codex may perform its own credential maintenance during an auth read.
+
 Each operation updates its own private record in `auth-profiles/maintenance/restarts/`.
 It includes the operation ID, action, target profile, timestamps, attempt,
 result, stage, sanitized original diagnostics and recovery outcome. The host
@@ -122,6 +135,49 @@ rechecks ownership before switching. An unmanaged external listener has no
 automatic restart action.
 
 ## Daily maintenance
+
+### Credential provenance journal
+
+The host keeps `maintenance/credential-audit/` separately from the phone's
+refresh/restart summaries. `events/` retains at most 2,048 events, each at most
+32 KiB, and removes events older than 90 days when writing. The rolling journal
+is not a promise of 90 days of history on a busy host. Unchanged observations
+produce an hourly heartbeat, not a full log every minute. Conflicting sync
+decisions are logged when they change and otherwise hourly. `observations.json`
+stores the latest file observations and last check time.
+
+Events correlate operation IDs, restart/refresh IDs, source/destination paths,
+account/login/credential generation references, issue/expiry/refresh timestamps,
+sync decisions, and before-write/read-back outcomes. References are HMACs with
+a private host-local key, not token values or plain token hashes. They never go
+into status RPCs or phone metadata. Files and key are private; they are not release
+artifacts. Error evidence retains original stage, type, RPC/HTTP codes, cause and
+suppressed diagnostics; overlarge events explicitly mark truncation.
+
+`file_observed` reports a baseline or change with `writer=not_attributed`: observing
+a new file does **not** prove which Codex process/host produced it. Refresh and
+switch events provide attribution only for operations the bridge executes.
+`write_planned` without `write_verified` is an incomplete operation, not proof of
+success or failure. `write_failed.intendedFilePresent` distinguishes a write that
+failed before commit from one whose new credential is present despite a later
+fsync/audit failure. Original errors remain errors in either case.
+
+Current maintenance's timestamp-based status is explicitly recorded as not
+verifying provider acceptance. Reads do not force refresh. Existing refresh history
+continues tracking actual refresh attempts; daily decisions include active-account
+skips, prior attempts, revocation skips and failures. A corrupt unrelated file is
+recorded as a failed observation rather than silently reported absent.
+
+Read the latest 50 events locally (does not refresh or change credentials):
+
+```sh
+/usr/bin/python3 phodex-bridge/src/auth-cli.py credential-history
+```
+
+These records begin when deployed; they cannot reconstruct earlier missing
+writes or observe another host's credential changes. A change overwritten between
+two checks may not be observed. Keep the key with private diagnostics if matching
+generations later, and do not publish credential-audit files to GitHub.
 
 The Android **Settings → Account and authorization** page displays scheduler
 checks, daily maintenance, current-account synchronization/fallback status and
@@ -184,6 +240,44 @@ are redacted. Detailed refresh diagnostics are private and bounded, with explici
 truncation markers. HTTP 401, HTTP 403, timeout, malformed responses and failed
 disk commits remain distinct; none alone is treated as proof of token expiry.
 
+### Refresh history and unread reminders
+
+`maintenance/refresh-history/<operation-id>.json` records each manual or automatic
+refresh separately, before rotation begins. It records source, profile, timestamps,
+duration, phase transitions, before/after expiry metadata, credential-change and
+commit evidence, and sanitized diagnostics (including cause, suppressed errors and
+available HTTP/RPC/OS codes). It never stores credentials. Diagnostics are limited
+to 256 KiB per record with an explicit truncation marker; at most 512 operations
+and 90 days are retained. Atomic writes use the existing authorization lock and
+private storage permissions. A later locked maintenance run marks unfinished
+operations interrupted, with an unknown outcome; it does not blindly repeat them.
+
+`maintenance/refresh-daily/YYYY-MM-DD.json` retains 90 daily scheduling reports,
+including skipped profiles and reasons. The scheduler heartbeat retains the latest
+failed profile state across waiting ticks and bridge restarts. Manual success also
+updates the success timestamp. Reading these records never refreshes a token.
+
+Paired Android clients use `account/profiles/refresh-history` (optional
+`operationId` for detail). The list carries up to 512 summaries; diagnostic details
+are capped at 24 KiB for the phone, explicitly marked if truncated. This endpoint
+is read-only and does not wait for the rotation lock. A retained pre-upgrade failure
+is identified as legacy; missing historical attempts are not reconstructed.
+
+Android checks after connecting while foregrounded, and then once per minute.
+Unseen failures open a global reminder across screens. Dismissal defers it until
+the next foreground entry; explicit acknowledgement persists per paired device
+and operation ID. Reading does not clear the fault or delete evidence. A later
+successful refresh does not silently acknowledge an unseen earlier failure. The
+account-management page also provides a history entry. This is an in-App reminder,
+not an OS push notification while the App is terminated. Read IDs are local to the
+installation; clearing App data may show retained failures again.
+
+Codex 0.172.0 can return a normal `getAuthStatus` response even when the internal
+refresh request failed. Remodex therefore verifies renewed credentials and disk
+commit instead of treating RPC success as renewal. If Codex exposes only an HTTP
+status, report `TOKEN_REFRESH_HTTP_REJECTED` and preserve the verification failure
+as cause; do not invent an expiry/revocation reason.
+
 Run these from `phodex-bridge` (the default home is `~/.codex`):
 
 ```sh
@@ -211,3 +305,32 @@ node --test test/auth-profiles.test.js test/auth-maintenance-integration.test.js
 The paired client calls `account/profiles/reset-card` with a specific credit ID. The host checks the running identity for the current account, or opens an isolated Codex with the selected saved profile and revision. Each step runs under the authorization manager lock and reads the ordinary Codex weekly quota and current card details. Missing or ambiguous quota, unavailable cards and unverifiable identities block redemption.
 
 An initial request only returns a result or a short-lived confirmation. At zero remaining, one confirmation is required. Above zero through 5% inclusive the host issues a second confirmation. Above 5% no confirmation is issued. Single-use confirmations bind the account, subject, profile, card and remaining percentage, expire after two minutes and are saved atomically on the host. The native consume call always identifies the card and uses an account/card-specific idempotency key. The paired router rejects direct native consume requests. After an uncertain result, read quota and card status before starting another attempt.
+
+## Validated file and text editing
+
+The Android authorization editor supports file selection and JSON text for both
+new profiles and inactive profile replacements. Editing first exports the exact
+selected revision through the existing protected file transfer. Credential text
+is volatile UI state, excluded from saved instance state and diagnostics; the
+editor uses a secure window. Text and file submissions share the 64 KiB bound,
+ChatGPT structure checks and protected upload/import route. Older bridges without
+`supportsValidatedImport` cannot save from this editor.
+
+Import now initializes an isolated Codex home, reads the account without forcing
+a refresh, and verifies quota access before committing. Zero quota is still valid
+authorization. This verifies current provider acceptance, not future refresh-token
+validity. Codex can refresh automatically during those reads: the importer rereads
+that isolated home's `auth.json` after closing the runtime and commits the resulting
+credential, never blindly reusing the upload. Account identity and the target's
+revision/active status are rechecked before the atomic library write. Current
+Codex credentials are not replaced and no account switch is performed.
+
+Failed validations or commits retain their isolated credentials privately under
+`maintenance/import-validation/` for recovery, including automatically renewed
+credentials. Ten retained operations block additional imports with
+`RECOVERY_REQUIRED` until inspected. Successful commits retain the old library
+file under `maintenance/imports/`, then remove the validation workspace. A failed
+post-commit status update/cleanup still reports its stage and does not erase the
+saved credential. Original RPC errors, stages and cleanup failures are preserved;
+credential values are redacted. A successful validated import replaces stale
+maintenance status while leaving historical diagnostic records intact.

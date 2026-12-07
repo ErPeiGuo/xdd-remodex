@@ -540,3 +540,33 @@ test("workspace/readImage rejects cwd widening outside a repository", async () =
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
 });
+
+test("desktop attachments preview and download independently of cwd and reject symlink escapes", async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "remodex-desktop-attachment-"));
+  const previous = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = home;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = previous;
+    fs.rmSync(home, {recursive:true, force:true});
+  });
+  const folder = path.join(home, "attachments", "test-id");
+  fs.mkdirSync(folder, {recursive:true});
+  const image = path.join(folder, "clipboard.png");
+  fs.writeFileSync(image, validOnePixelPNG);
+  const preview = await handleWorkspaceMethod("workspace/readImage", {path:image});
+  assert.equal(preview.dataBase64, validOnePixelPNG.toString("base64"));
+  const info = await handleWorkspaceMethod("workspace/fileInfo", {path:image});
+  assert.equal(info.previewKind, "image");
+  const text = path.join(folder, "notes.txt");
+  fs.writeFileSync(text, "attachment text");
+  assert.equal((await handleWorkspaceMethod("workspace/readFile", {path:text})).content, "attachment text");
+  const outside = path.join(home, "private.png");
+  fs.writeFileSync(outside, validOnePixelPNG);
+  const escape = path.join(folder, "escape.png");
+  fs.symlinkSync(outside, escape);
+  for (const method of ["workspace/readImage", "workspace/fileInfo", "workspace/readFile"]) {
+    await assert.rejects(handleWorkspaceMethod(method, {path:escape}), e => e.errorCode === "file_path_not_allowed");
+    await assert.rejects(handleWorkspaceMethod(method, {path:path.join(folder,"missing.png")}), e => e.errorCode === "file_not_found");
+  }
+});

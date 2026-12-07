@@ -4,7 +4,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { createHash } = require('crypto');
-const { createWorkspaceUploadHandler, MAX_UPLOAD_BYTES, UPLOAD_CHUNK_BYTES } = require('../src/workspace-upload');
+const { createWorkspaceUploadHandler, MAX_UPLOAD_BYTES } = require('../src/workspace-upload');
 const { handleWorkspaceMethod, handleWorkspaceRequest, inlineUploadedTurnImages } = require('../src/workspace-handler');
 const hash = data => createHash('sha256').update(data).digest('hex');
 
@@ -57,10 +57,14 @@ test('completed ordinary uploads are readable and downloadable with their exact 
   assert.deepEqual(Buffer.from(chunk.dataBase64, 'base64'), bytes);
 });
 
-test('100 MB file is uploaded in bounded chunks, verified, and retained on a late abort', async t => {
+test('500 MB file is uploaded in bounded chunks, verified, and retained on a late abort', async t => {
   const { upload } = setup(t);
-  const begin = await upload('workspace/uploadBegin', { fileName: 'large archive.zip', byteLength: MAX_UPLOAD_BYTES });
-  const bytes = Buffer.alloc(UPLOAD_CHUNK_BYTES, 0x73);
+  assert.equal(MAX_UPLOAD_BYTES, 500 * 1024 * 1024);
+  await assert.rejects(upload('workspace/uploadBegin', { fileName: 'oversize.zip', byteLength: MAX_UPLOAD_BYTES + 1 }), { errorCode: 'upload_too_large' });
+  const begin = await upload('workspace/uploadBegin', { fileName: 'large archive.zip', byteLength: MAX_UPLOAD_BYTES, maxChunkBytes: 1024 * 1024 });
+  assert.equal(begin.maxBytes, MAX_UPLOAD_BYTES);
+  assert.equal(begin.chunkBytes, 1024 * 1024);
+  const bytes = Buffer.alloc(begin.chunkBytes, 0x73);
   const whole = createHash('sha256');
   for (let offset = 0; offset < MAX_UPLOAD_BYTES; offset += bytes.length) {
     const result = await upload('workspace/uploadChunk', { uploadId: begin.uploadId, offset, dataBase64: bytes.toString('base64'), sha256: hash(bytes) });
@@ -74,6 +78,30 @@ test('100 MB file is uploaded in bounded chunks, verified, and retained on a lat
   assert.equal(actualHash.digest('hex'), digest);
   assert.equal((await upload('workspace/uploadAbort', { uploadId: begin.uploadId })).aborted, false);
   assert.equal(fs.existsSync(finish.path), true);
+});
+
+test('negotiates file-size tiers, unknown size and old clients without exceeding either peer limit', async t => {
+  const { upload } = setup(t);
+  const MiB = 1024 * 1024;
+  const cases = [
+    [0, MiB, 256 * 1024], [8 * MiB, MiB, 256 * 1024],
+    [8 * MiB + 1, MiB, 512 * 1024], [64 * MiB, MiB, 512 * 1024],
+    [64 * MiB + 1, MiB, MiB], [500 * MiB, MiB, MiB],
+    [null, MiB, 256 * 1024], [500 * MiB, undefined, 256 * 1024],
+    [500 * MiB, 512 * 1024, 512 * 1024], [500 * MiB, 8 * MiB, MiB],
+  ];
+  for (const [byteLength, maxChunkBytes, expected] of cases) {
+    const begin = await upload('workspace/uploadBegin', { fileName: 'tier.bin', byteLength, maxChunkBytes });
+    assert.equal(begin.chunkBytes, expected);
+    const bytes = Buffer.alloc(expected + 1);
+    await assert.rejects(upload('workspace/uploadChunk', {
+      uploadId: begin.uploadId, offset: 0, dataBase64: bytes.toString('base64'), sha256: hash(bytes),
+    }), { errorCode: 'invalid_upload_chunk' });
+    await upload('workspace/uploadAbort', { uploadId: begin.uploadId });
+  }
+  for (const maxChunkBytes of [0, -1, 1.5, '1048576']) {
+    await assert.rejects(upload('workspace/uploadBegin', { fileName: 'bad.bin', maxChunkBytes }), { errorCode: 'invalid_upload_limits' });
+  }
 });
 
 test('rejects oversize declarations, traversal, corrupt chunks and incorrect final hash', async t => {

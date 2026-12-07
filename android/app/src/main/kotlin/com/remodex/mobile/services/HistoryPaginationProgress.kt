@@ -14,9 +14,10 @@ internal fun historyPaginationAfterPage(
 ): ThreadHistoryPaginationState {
     // Refreshing the newest window does not undo pages already loaded at the older boundary.
     // A complete server snapshot or a pagination protocol change establishes a new boundary.
-    val keepOlderBoundary = initialLoad && (previous.canLoadOlder || previous.hasAuthoritativeLocalHistoryStart) &&
+    val keepOlderBoundary = initialLoad && !previous.requiresHistoryReload && (previous.canLoadOlder || previous.hasAuthoritativeLocalHistoryStart) &&
         previous.usesItemPagination == page.itemPage && page.nextCursor != null
     return previous.copy(
+        requiresHistoryReload = false,
         waitingForFirstMessage = false,
         olderCursor = if (keepOlderBoundary) previous.olderCursor else page.nextCursor,
         exhaustedOlderCursor = if (keepOlderBoundary) previous.exhaustedOlderCursor else if (page.nextCursor == null) JSONValue.Null else null,
@@ -28,26 +29,21 @@ internal fun historyPaginationAfterPage(
         usesItemPagination = page.itemPage,
         olderPageAnchorMessageId = if (keepOlderBoundary) previous.olderPageAnchorMessageId else oldestMessageId ?: previous.olderPageAnchorMessageId,
         lastPageItemKeys = if (keepOlderBoundary) previous.lastPageItemKeys else page.itemKeys,
+        recentGapCursor = previous.recentGapCursor.takeIf { page.itemPage && page.nextCursor != null },
+        recentGapTail = previous.recentGapTail.takeIf { page.itemPage && page.nextCursor != null },
+        recentGapAnchor = previous.recentGapAnchor.takeIf { page.itemPage && page.nextCursor != null },
+        recentGapOwnsBoundary = previous.recentGapOwnsBoundary && page.itemPage && page.nextCursor != null,
     )
 }
 
-/** Reconnect catch-up walks from the newest page without borrowing the user's older cursor. */
-internal suspend fun walkRecentHistoryGap(
-    startCursor: JSONValue?,
-    previousTail: Pair<String, String>,
-    requireCurrent: () -> Unit,
-    fetch: suspend (JSONValue) -> ThreadHistoryPage,
-    merge: suspend (ThreadHistoryPage) -> Unit,
-) {
-    var cursor = startCursor
-    val visited = mutableSetOf<JSONValue>()
-    while (cursor != null && cursor != JSONValue.Null) {
-        requireCurrent()
-        if (!visited.add(cursor)) throw com.remodex.mobile.core.error.CodexServiceError.InvalidResponse("Recent history gap repeated a cursor")
-        val page = fetch(cursor)
-        requireCurrent()
-        merge(page)
-        if (previousTail in page.itemKeys) return
-        cursor = page.nextCursor
-    }
+/** A manually fetched gap must never advance the reader's older-history boundary. */
+internal fun historyPaginationAfterGap(previous: ThreadHistoryPaginationState, page: ThreadHistoryPage,
+    anchor: String?): ThreadHistoryPaginationState {
+    val done = previous.recentGapTail in page.itemKeys || page.nextCursor == null
+    val boundary = if (previous.recentGapOwnsBoundary) historyPaginationAfterPage(previous, page,
+        page.turns.firstOrNull()?.objectValue?.get("id")?.stringValue, anchor, initialLoad = false) else previous
+    return boundary.copy(recentGapCursor = if (done) null else page.nextCursor,
+        recentGapTail = if (done) null else previous.recentGapTail,
+        recentGapAnchor = if (done) null else anchor ?: previous.recentGapAnchor,
+        recentGapOwnsBoundary = !done && previous.recentGapOwnsBoundary)
 }

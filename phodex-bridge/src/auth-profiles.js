@@ -12,7 +12,7 @@ async function manageAuthProfiles(action, params, authFile, {
   if (authFile?.status !== 'present' || authFile.storage !== 'file') {
     throw Object.assign(new Error('The connected Codex does not expose a managed local auth file'), { errorCode: 'AUTH_PROFILES_UNAVAILABLE' });
   }
-  const withoutProfile = ['list', 'status', 'maintenance', 'restart', 'restart-progress', 'runtime-quota', 'adopt'].includes(action);
+  const withoutProfile = ['list', 'status', 'maintenance', 'restart', 'restart-progress', 'runtime-quota', 'adopt', 'refresh-history'].includes(action);
   if (!withoutProfile && !['check', 'import', 'rename', 'remove', 'export', 'query', 'refreshToken', 'switch', 'reset-card'].includes(action)) throw new Error('Invalid auth profile action');
   // Validate the wire format here; the host manager authoritatively checks registration.
   const validProfile = typeof params.profile === 'string' && /^[1-9][0-9]*$/.test(params.profile) && params.profile.trim() === params.profile;
@@ -26,6 +26,10 @@ async function manageAuthProfiles(action, params, authFile, {
     throw cause;
   }
   const args = [path.join(__dirname, 'auth-profiles.py'), '--home', path.dirname(authFile.path), action];
+  if (action === 'refresh-history' && params.operationId !== undefined) {
+    if (typeof params.operationId !== 'string' || !/^(?:[a-f0-9-]{36}|legacy-[a-f0-9]{32})$/.test(params.operationId)) throw new Error('Invalid refresh operation ID');
+    args.push('--operation-id', params.operationId);
+  }
   if (!withoutProfile) args.push('--profile', params.profile, '--revision', liveCard ? 'current' : params.revision);
   if (action === 'reset-card') {
     if (typeof params.creditId !== 'string' || !params.creditId.trim() || params.creditId.length > 512 || /[\x00-\x1f]/.test(params.creditId)) throw new Error('Invalid reset card ID');

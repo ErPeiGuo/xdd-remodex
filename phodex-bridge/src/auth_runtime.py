@@ -43,6 +43,44 @@ def read_runtime_token(api, socket_path):
         return live_token(api, call)
 
 
+def verify_unavailable_switch_source(api, socket_path, expected):
+    """Allow recovery from missing old credentials only for this file-backed runtime.
+
+    A missing exported token is not a different account. RPC/transport failures,
+    external credential stores and a positively different identity still block writes.
+    The restart coordinator separately verifies the process owner and file revisions.
+    """
+    from pathlib import Path
+    from auth_restarts import RestartError
+    with runtime_session(api, socket_path) as call:
+        status = call('getAuthStatus', {'refreshToken': False, 'includeToken': True})
+        token = status.get('authToken')
+        if isinstance(token, str) and token:
+            api.secrets.add(token)
+            if not token_matches_profile(api, token, expected):
+                raise RestartError('RESTART_ACCOUNT_MISMATCH', 'Current authorization differs from the live Codex account')
+            return {'status': 'matched'}
+        if token is not None and token != '':
+            raise RestartError('RESTART_AUTH_RESPONSE_INVALID', 'Codex returned an invalid authToken type')
+        if status.get('authMethod') not in (None, 'chatgpt') or status.get('requiresOpenaiAuth') is not True:
+            raise RestartError('RESTART_ACCOUNT_UNCONFIRMED', 'Codex did not expose a verifiable managed ChatGPT identity')
+        config = call('config/read', {'includeLayers': True})
+        if config.get('config', {}).get('cli_auth_credentials_store') != 'file':
+            raise RestartError('RESTART_AUTH_SOURCE_UNCONFIRMED', 'Cannot switch an unconfirmed account without a verified file credential store')
+        homes = set()
+        for layer in config.get('layers') or []:
+            name = layer.get('name') or {}
+            file = name.get('file')
+            if name.get('type') == 'user' and not layer.get('disabledReason') and isinstance(file, str):
+                path = Path(file)
+                if path.is_absolute() and path.name == 'config.toml':
+                    homes.add(path.parent.resolve())
+        if homes != {api.m.BASE.resolve()}:
+            raise RestartError('RESTART_AUTH_SOURCE_UNCONFIRMED', 'Codex configuration does not confirm this authorization directory')
+        return {'status': 'unconfirmed', 'reason': 'auth_token_not_returned',
+                'recoveryBasis': 'verified_local_file_store'}
+
+
 def runtime_quota(api, expected=None):
     """Attribute quota only when the same account is observed on both sides of the RPC."""
     from datetime import datetime, timezone

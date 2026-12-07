@@ -45,6 +45,138 @@ class ProfileTests(unittest.TestCase):
         for p in reversed(self.patches): p.stop()
         self.temp.cleanup()
 
+    def test_credential_audit_observes_same_timestamp_rotation_without_exposing_secrets(self):
+        audit = self.api.audit
+        audit.observe()
+        count = len(audit.read_events(2048)['events'])
+        audit.observe()
+        self.assertEqual(len(audit.read_events(2048)['events']), count)
+        auth = m.read(m.BASE/'auth.json')[1]
+        auth['tokens']['refresh_token'] = 'rotated-but-same-timestamp'
+        m.save_json(m.BASE/'auth.json', auth)
+        audit.observe()
+        event = audit.read_events()['events'][0]
+        self.assertEqual(event['event'], 'file_observed')
+        self.assertEqual(event['writer'], 'not_attributed')
+        self.assertEqual(event['before']['lastRefresh'], event['after']['lastRefresh'])
+        self.assertNotEqual(event['before']['credentialRef'], event['after']['credentialRef'])
+        self.assertEqual(event['before']['accessRef'], event['after']['accessRef'])
+        self.assertNotEqual(event['before']['refreshRef'], event['after']['refreshRef'])
+        serialized = ''.join(p.read_text() for p in audit.root.rglob('*.json'))
+        for secret in ('active-new', 'rotated-but-same-timestamp', 'active-account', auth['tokens']['access_token']):
+            self.assertNotIn(secret, serialized)
+        self.assertEqual((audit.root/'key').stat().st_mode & 0o777, 0o600)
+
+    def test_audit_sync_records_newer_saved_and_actual_write_readback(self):
+        audit = self.api.audit
+        path = m.PROFILES/'2/auth.json'
+        raw, active = m.read(m.BASE/'auth.json')
+        self.assertEqual(audit.sync(path, raw, active), 'synced_newer_active')
+        events = audit.read_events()['events']
+        planned = next(e for e in events if e['event'] == 'write_planned')
+        verified = next(e for e in events if e['event'] == 'write_verified')
+        self.assertEqual(planned['writeId'], verified['writeId'])
+        self.assertEqual(planned['expected']['credentialRef'], verified['after']['credentialRef'])
+        active['last_refresh'] = '2026-10-01T00:00:00Z'
+        raw = json.dumps(active).encode()
+        saved = path.read_bytes()
+        self.assertEqual(audit.sync(path, raw, active), 'kept_newer_saved')
+        self.assertEqual(audit.read_events()['events'][0]['outcome'], 'kept_newer_saved')
+        self.assertEqual(path.read_bytes(), saved)
+        count = len(audit.read_events(2048)['events'])
+        audit.sync(path, raw, active)
+        self.assertEqual(len(audit.read_events(2048)['events']), count)
+
+    def test_audit_write_error_after_commit_retains_cause_and_proves_file_present(self):
+        audit = self.api.audit
+        path = m.PROFILES/'1/auth.json'
+        raw = json.dumps(credential('other-account', 'new-private-refresh')).encode()
+        real_atomic = m.atomic
+        def atomic_then_error(destination, data):
+            real_atomic(destination, data)
+            if destination == path:
+                raise OSError('fixture fsync failed') from ValueError('fixture root cause')
+        with patch.object(m, 'atomic', side_effect=atomic_then_error):
+            with self.assertRaises(OSError):
+                audit.commit(path, raw, 'test_write')
+        event = audit.read_events()['events'][0]
+        self.assertEqual(event['event'], 'write_failed')
+        self.assertTrue(event['intendedFilePresent'])
+        self.assertEqual(event['diagnostic']['cause']['type'], 'ValueError')
+        self.assertEqual(event['auditPhase'], 'write_commit')
+        self.assertNotIn('new-private-refresh', json.dumps(event))
+
+    def test_audit_secondary_failure_cannot_replace_primary_or_swallow_cancellation(self):
+        import asyncio
+        audit = self.api.audit
+        real_emit = audit.emit
+        def emit(event, **fields):
+            if event == 'operation_failed':
+                raise OSError('fixture audit disk failure')
+            return real_emit(event, **fields)
+        for error in (m.RpcError({'code': -32001, 'message': 'fixture rejected'}), asyncio.CancelledError('fixture cancelled')):
+            with patch.object(audit, 'emit', side_effect=emit), self.assertRaises(type(error)) as caught:
+                with audit.operation_scope('query', '1'):
+                    raise error
+            self.assertIs(caught.exception, error)
+            self.assertEqual(error.suppressed[0].args, ('fixture audit disk failure',))
+
+    def test_audit_retention_and_read_only_history(self):
+        import auth_audit
+        audit = self.api.audit
+        with patch.object(auth_audit, 'MAX_EVENTS', 3):
+            for i in range(5):audit.emit('fixture', sequence=i)
+        events = audit.read_events()['events']
+        self.assertEqual([e['sequence'] for e in events], [4, 3, 2])
+        folder = audit.root/'events'
+        files = {p.name: p.read_bytes() for p in folder.iterdir()}
+        audit.read_events()
+        self.assertEqual({p.name: p.read_bytes() for p in folder.iterdir()}, files)
+        for p in folder.iterdir():self.assertEqual(p.stat().st_mode & 0o777, 0o600)
+        audit.emit('fixture', diagnostic={'message': 'X' * 100000})
+        latest = audit.read_events()['events'][0]
+        self.assertTrue(latest['truncated'])
+        self.assertLessEqual(len(json.dumps(latest).encode()), auth_audit.MAX_EVENT_BYTES)
+
+    def test_audit_failed_write_ahead_does_not_mutate_credentials(self):
+        path = m.PROFILES/'1/auth.json'
+        before = path.read_bytes()
+        with patch.object(self.api.audit, 'emit', side_effect=OSError('fixture audit unavailable')):
+            with self.assertRaises(OSError):
+                self.api.audit.commit(path, json.dumps(credential('other-account','new')).encode(), 'import')
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_audit_observation_failure_is_not_a_deleted_slot(self):
+        path = m.PROFILES/'3/auth.json'
+        m.atomic(path, b'{invalid json')
+        self.api.audit.observe()
+        row = self.api.audit.state()['files']['3']
+        self.assertEqual(row['observationError']['type'], 'JSONDecodeError')
+        self.assertNotIn('exists', row)
+
+    def test_host_cli_records_import_and_query_failure_with_operation_ids(self):
+        import subprocess
+        import os
+        upload = m.BASE/'remodex_uploads/sample/auth.json'
+        m.save_json(upload, credential('other-account','cli-import-secret'))
+        command = [sys.executable, str(Path(__file__).parents[1]/'src/auth-profiles.py'), '--home', str(m.BASE)]
+        response = subprocess.run([*command, 'import', '--profile','1','--revision',self.revision,'--source',str(upload)],
+                                  capture_output=True,text=True,check=True, env={**os.environ,
+                                      'REMODEX_AUTH_CODEX_BIN': str(Path(__file__).parent/'fixtures/auth-import-codex.py')})
+        self.assertTrue(json.loads(response.stdout)['ok'], response.stdout)
+        self.assertTrue(json.loads(response.stdout)['result']['validated'])
+        failure = subprocess.run([*command, 'query', '--profile','1','--revision','stale'], capture_output=True,text=True,check=True)
+        self.assertFalse(json.loads(failure.stdout)['ok'])
+        history = subprocess.run([*command,'credential-history'],capture_output=True,text=True,check=True)
+        rows = json.loads(history.stdout)['result']['events']
+        failed = next(row for row in rows if row['event'] == 'operation_failed')
+        self.assertEqual(failed['operation'], 'query')
+        self.assertEqual(failed['diagnostic']['code'], 'PROFILE_CHANGED')
+        written = next(row for row in rows if row['event'] == 'write_verified')
+        self.assertEqual(written['operation'], 'import')
+        self.assertNotEqual(failed['operationId'], written['operationId'])
+        self.assertNotIn('cli-import-secret', history.stdout)
+
     def test_manually_restarted_runtime_recovers_only_the_matching_selection(self):
         self.api.socket = str(m.BASE / 'test.sock')
         selection = {'profile': '2', 'unit': 'test-switch'}
@@ -316,7 +448,13 @@ class ProfileTests(unittest.TestCase):
         record['tokens'].update(access_token='h.' + part + '.s', id_token='opaque')
         upload = m.BASE / 'remodex_uploads' / 'file.json'
         m.save_json(upload, record)
-        result = self.api.import_profile('1', 'missing', upload, '')['profileInfo']
+        base_rpc = self.rpc(account='test-account')
+        class KeepDisplayCredential(base_rpc):
+            def call(self, number, method, params):
+                if method == 'account/rateLimits/read': return {'rateLimits': {}}
+                return super().call(number, method, params)
+        with patch.object(m, 'RPC', KeepDisplayCredential):
+            result = self.api.import_profile('1', 'missing', upload, '')['profileInfo']
         self.assertEqual(result['email'], 'first@example.test')
         self.assertIsNone(result['accountName'])
         self.assertIsNone(result['displayName'])
@@ -348,7 +486,7 @@ class ProfileTests(unittest.TestCase):
         with patch.object(api.RestartOperations, 'owner', return_value='restart'), patch.object(api.RestartOperations, 'command') as command:
             final = api.RestartOperations(self.api).run(result['operationId'])
         command.assert_not_called()
-        self.assertEqual(final['failure']['code'], 'RESTART_SELECTION_CHANGED')
+        self.assertEqual(final['failure']['code'], 'RESTART_SELECTION_CHANGED', final['failure'])
         self.assertEqual(m.read(m.BASE/'auth.json')[1]['tokens']['refresh_token'], 'newer-credential-version')
 
     def test_new_profile_query_uses_registry_without_changing_active_account(self):
@@ -398,6 +536,137 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual((rejected['status'], rejected['failure']['code']), ('failed', 'RESTART_RUNTIME_MISMATCH'))
         self.assertEqual((m.BASE/'auth.json').read_bytes(), original)
         daemon.assert_not_called()
+
+    def missing_token_switch_fixture(self, *, target_token=True):
+        ops = api.RestartOperations(self.api)
+        self.api.socket = str(ops.canonical_socket)
+        selected = m.read(m.PROFILES/'1/auth.json')[1]
+        selected['tokens']['access_token'] += '-selected'
+        m.save_json(m.PROFILES/'1/auth.json', selected)
+        revision = self.api.metadata('1', selected)['revision']
+        with patch.object(ops, 'owner', return_value='restart'), patch.object(m.subprocess, 'run'):
+            pending = ops.schedule('1', revision)
+        calls = []
+        def call(method, params):
+            calls.append((method, params))
+            if method == 'getAuthStatus':
+                self.assertFalse(params['refreshToken'])
+                current = m.read(m.BASE/'auth.json')[1]
+                token = selected['tokens']['access_token'] if target_token and current == selected else None
+                return {'authMethod': 'chatgpt', 'authToken': token, 'requiresOpenaiAuth': True}
+            self.assertEqual(method, 'config/read')
+            return {'config': {'cli_auth_credentials_store': 'file'},
+                    'layers': [{'name': {'type': 'user', 'file': str(m.BASE/'config.toml')}}]}
+        return ops, pending, call, calls
+
+    def test_switch_can_recover_from_old_account_without_exported_token(self):
+        ops, pending, call, calls = self.missing_token_switch_fixture()
+        with patch('auth_runtime.runtime_session') as session, patch.object(ops, 'owner', return_value='restart'), \
+                patch.object(ops, 'command') as restart:
+            session.return_value.__enter__.return_value = call
+            final = ops.run(pending['operationId'])
+        self.assertEqual(final['status'], 'ready')
+        self.assertEqual(final['sourceIdentity'], {'status': 'unconfirmed', 'reason': 'auth_token_not_returned',
+                         'recoveryBasis': 'verified_local_file_store'})
+        self.assertEqual(final['targetIdentity']['status'], 'matched')
+        restart.assert_called_once_with('restart', 120)
+        self.assertEqual((m.BASE/'auth.json').read_bytes(), (m.PROFILES/'1/auth.json').read_bytes())
+        self.assertEqual((m.PROFILES/'2/auth.json').read_bytes(), self.active)
+        self.assertTrue(any(method == 'config/read' for method, _ in calls))
+        self.assertNotIn('-selected', json.dumps(final))
+
+    def test_switch_does_not_report_success_when_new_account_token_is_missing(self):
+        ops, pending, call, _ = self.missing_token_switch_fixture(target_token=False)
+        with patch('auth_runtime.runtime_session') as session, patch.object(ops, 'owner', return_value='restart'), \
+                patch.object(ops, 'command'):
+            session.return_value.__enter__.return_value = call
+            final = ops.run(pending['operationId'])
+        self.assertEqual(final['status'], 'failed')
+        self.assertEqual(final['failure']['code'], 'RESTART_ACCOUNT_UNCONFIRMED')
+        self.assertEqual(final['failure']['stage'], 'runtime_account_verification')
+        self.assertEqual(final['targetIdentity']['status'], 'unconfirmed')
+        self.assertEqual(final['recovery']['status'], 'verification_required')
+        self.assertEqual((m.STATE/'restart-recovery'/pending['operationId']/'auth.json').read_bytes(), self.active)
+
+    def test_missing_token_fallback_still_rejects_concurrent_file_change(self):
+        ops, pending, call, _ = self.missing_token_switch_fixture()
+        changed = credential('another-account', 'concurrent-credential')
+        def changing_call(method, params):
+            result = call(method, params)
+            if method == 'config/read':
+                m.save_json(m.BASE/'auth.json', changed)
+            return result
+        with patch('auth_runtime.runtime_session') as session, patch.object(ops, 'owner', return_value='restart'), \
+                patch.object(ops, 'command') as restart:
+            session.return_value.__enter__.return_value = changing_call
+            final = ops.run(pending['operationId'])
+        self.assertEqual(final['failure']['code'], 'RESTART_SELECTION_CHANGED', final['failure'])
+        restart.assert_not_called()
+        self.assertEqual(m.read(m.BASE/'auth.json')[1], changed)
+
+    def test_switch_still_rejects_a_positively_different_runtime_account(self):
+        ops, pending, _, _ = self.missing_token_switch_fixture()
+        with patch('auth_runtime.read_runtime_token', return_value='different-token'), \
+                patch.object(ops, 'owner', return_value='restart'), patch.object(ops, 'command') as restart:
+            final = ops.run(pending['operationId'])
+        self.assertEqual(final['failure']['code'], 'RESTART_ACCOUNT_MISMATCH')
+        self.assertEqual(final['sourceIdentity']['status'], 'mismatched')
+        self.assertEqual((m.BASE/'auth.json').read_bytes(), self.active)
+        restart.assert_not_called()
+
+    def test_unknown_source_requires_correct_home_file_storage_and_managed_mode(self):
+        from auth_runtime import verify_unavailable_switch_source
+        expected = m.read(m.BASE/'auth.json')[1]
+        for storage, home, method, code in [
+                ('keyring', m.BASE, 'chatgpt', 'RESTART_AUTH_SOURCE_UNCONFIRMED'),
+                ('auto', m.BASE, 'chatgpt', 'RESTART_AUTH_SOURCE_UNCONFIRMED'),
+                ('file', m.BASE/'other', 'chatgpt', 'RESTART_AUTH_SOURCE_UNCONFIRMED'),
+                ('file', None, 'chatgpt', 'RESTART_AUTH_SOURCE_UNCONFIRMED'),
+                ('file', m.BASE, 'chatgptAuthTokens', 'RESTART_ACCOUNT_UNCONFIRMED')]:
+            with self.subTest(storage=storage, home=home, method=method), patch('auth_runtime.runtime_session') as session:
+                session.return_value.__enter__.return_value = lambda name, params: (
+                    {'authMethod': method, 'authToken': None, 'requiresOpenaiAuth': True} if name == 'getAuthStatus'
+                    else {'config': {'cli_auth_credentials_store': storage},
+                          'layers': [{'name': {'type': 'user', 'file': str(home/'config.toml')}}] if home else []})
+                with self.assertRaises(RestartError) as caught:
+                    verify_unavailable_switch_source(self.api, '/test.sock', expected)
+                self.assertEqual(caught.exception.code, code)
+
+    def test_switch_auth_probe_failure_keeps_rpc_cause_and_never_writes(self):
+        ops, pending, call, _ = self.missing_token_switch_fixture()
+        def failed_call(method, params):
+            if method == 'config/read':
+                raise m.RpcError({'code': -32601, 'message': 'fixture config unavailable'}) from TimeoutError('fixture cause')
+            return call(method, params)
+        with patch('auth_runtime.runtime_session') as session, patch.object(ops, 'owner', return_value='restart'), \
+                patch.object(ops, 'command') as restart:
+            session.return_value.__enter__.return_value = failed_call
+            final = ops.run(pending['operationId'])
+        self.assertEqual(final['failure']['rpc']['code'], -32601)
+        self.assertEqual(final['failure']['cause']['type'], 'TimeoutError')
+        self.assertEqual(final['failure']['stage'], 'restart_selection')
+        self.assertIn('failed_call', final['failure']['stack'])
+        self.assertEqual((m.BASE/'auth.json').read_bytes(), self.active)
+        restart.assert_not_called()
+
+    def test_missing_token_recovery_rechecks_owner_before_writes(self):
+        ops, pending, call, _ = self.missing_token_switch_fixture()
+        with patch('auth_runtime.runtime_session') as session, \
+                patch.object(ops, 'owner', side_effect=['restart', 'direct']), patch.object(ops, 'command') as restart:
+            session.return_value.__enter__.return_value = call
+            final = ops.run(pending['operationId'])
+        self.assertEqual(final['failure']['code'], 'RESTART_RUNTIME_MISMATCH')
+        self.assertEqual((m.BASE/'auth.json').read_bytes(), self.active)
+        restart.assert_not_called()
+
+    def test_source_recheck_rejects_a_different_account_that_becomes_visible(self):
+        from auth_runtime import verify_unavailable_switch_source
+        with patch('auth_runtime.runtime_session') as session:
+            session.return_value.__enter__.return_value = lambda method, params: {'authToken': 'another-private-token'}
+            with self.assertRaises(RestartError) as caught:
+                verify_unavailable_switch_source(self.api, '/test.sock', m.read(m.BASE/'auth.json')[1])
+        self.assertEqual(caught.exception.code, 'RESTART_ACCOUNT_MISMATCH')
+        self.assertNotIn('another-private-token', json.dumps(self.api.error(caught.exception)))
 
     def test_stale_selection_and_active_account_are_rejected_without_writes(self):
         for number, revision, code in [('1', 'old', 'PROFILE_CHANGED'), ('2', self.revision, 'PROFILE_CHANGED'), ('../auth', self.revision, 'INVALID_PROFILE')]:
@@ -558,12 +827,78 @@ class ProfileTests(unittest.TestCase):
                     if conflict: m.save_json(m.PROFILES/'1/auth.json', credential('other-account', 'concurrent-secret'))
                     if compat and number == 3: raise m.RpcError({'code': -32602, 'message': 'invalid params excludeResetCreditDetails'})
                     if fail: raise m.RpcError({'code': 401, 'message': 'denied inactive-original', 'data': {'stage': 'quota'}})
-                    if not compat: owner.assertEqual(params, {'excludeResetCreditDetails': False})
+                    if not compat: owner.assertIn(params, ({'excludeResetCreditDetails': False}, {}))
                     return {'rateLimits': {'primary': {'usedPercent': 25, 'windowDurationMins': 10080}}, 'rateLimitResetCredits': {'availableCount': 2, 'credits': []}}
                 return {}
             def close(self):
                 if close_fail: raise OSError('close failed')
         return RPC
+
+    def test_import_validates_and_commits_renewed_credential_with_original_backup(self):
+        original = (m.PROFILES/'1/auth.json').read_bytes()
+        upload = m.BASE/'remodex_uploads/import.json'
+        m.save_json(upload, credential('other-account', 'import-secret'))
+        with patch.object(m, 'RPC', self.rpc()):
+            result = self.api.import_profile('1', self.revision, str(upload))
+        self.assertTrue(result['validated'])
+        self.assertEqual(m.read(m.PROFILES/'1/auth.json')[1]['tokens']['refresh_token'], 'rotated-secret')
+        self.assertEqual((m.BASE/'auth.json').read_bytes(), self.active)
+        self.assertEqual(next((m.STATE/'imports').glob('*/auth.json')).read_bytes(), original)
+        self.assertEqual(list((m.STATE/'import-validation').iterdir()), [])
+
+    def test_import_rejection_preserves_old_file_cause_cleanup_and_rotated_recovery(self):
+        original = (m.PROFILES/'1/auth.json').read_bytes()
+        upload = m.BASE/'remodex_uploads/import.json'
+        m.save_json(upload, credential('other-account', 'inactive-original'))
+        with patch.object(m, 'RPC', self.rpc(fail=True, close_fail=True)):
+            with self.assertRaises(m.RpcError) as caught:
+                self.api.import_profile('1', self.revision, str(upload))
+        report = self.api.error(caught.exception)
+        self.assertEqual(report['rpc']['code'], 401)
+        self.assertEqual(report['stage'], 'import_rate_limits')
+        self.assertEqual(report['suppressed'][0]['stage'], 'import_validation_cleanup')
+        self.assertNotIn('inactive-original', json.dumps(report))
+        self.assertNotIn('rotated-secret', json.dumps(report))
+        self.assertEqual((m.PROFILES/'1/auth.json').read_bytes(), original)
+        saved = next((m.STATE/'import-validation').glob('*/auth.json'))
+        self.assertEqual(m.read(saved)[1]['tokens']['refresh_token'], 'rotated-secret')
+        self.assertEqual(saved.stat().st_mode & 0o777, 0o600)
+
+    def test_import_commit_failure_keeps_new_credential_and_original_library(self):
+        original = (m.PROFILES/'1/auth.json').read_bytes()
+        upload = m.BASE/'remodex_uploads/import.json'
+        m.save_json(upload, credential('other-account', 'inactive-original'))
+        with patch.object(m, 'RPC', self.rpc()), patch.object(self.api.audit, 'commit', side_effect=OSError('fixture commit failed')):
+            with self.assertRaises(OSError) as caught:
+                self.api.import_profile('1', self.revision, str(upload))
+        self.assertEqual(self.api.error(caught.exception)['stage'], 'import_commit')
+        self.assertEqual((m.PROFILES/'1/auth.json').read_bytes(), original)
+        recovery = next((m.STATE/'import-validation').glob('*/auth.json'))
+        self.assertEqual(m.read(recovery)[1]['tokens']['refresh_token'], 'rotated-secret')
+
+    def test_import_rejects_malformed_and_active_targets_before_starting_codex(self):
+        upload = m.BASE/'remodex_uploads/import.json'
+        m.atomic(upload, b'{"tokens":{}}')
+        with patch.object(m, 'RPC') as rpc:
+            with self.assertRaises(ValueError): self.api.import_profile('3', 'missing', str(upload), 'new')
+            m.save_json(upload, credential('other-account', 'inactive-original'))
+            revision = next(r['revision'] for r in self.api.status()['profiles'] if r['id']=='2')
+            with self.assertRaises(api.ProfileError) as caught: self.api.import_profile('2', revision, str(upload))
+            self.assertEqual(caught.exception.code, 'PROFILE_ACTIVE')
+            rpc.assert_not_called()
+        self.assertEqual((m.BASE/'auth.json').read_bytes(), self.active)
+
+    def test_import_new_failure_and_concurrent_replace_never_overwrite_library(self):
+        upload = m.BASE/'remodex_uploads/import.json'
+        m.save_json(upload, credential('other-account', 'inactive-original'))
+        with patch.object(m, 'RPC', self.rpc(fail=True)):
+            with self.assertRaises(m.RpcError): self.api.import_profile('3', 'missing', str(upload), 'new')
+        self.assertFalse((m.PROFILES/'3').exists())
+        with patch.object(m, 'RPC', self.rpc(conflict=True)):
+            with self.assertRaises(api.ProfileError) as caught: self.api.import_profile('1', self.revision, str(upload))
+        self.assertEqual(caught.exception.code, 'PROFILE_CHANGED')
+        self.assertEqual(m.read(m.PROFILES/'1/auth.json')[1]['tokens']['refresh_token'], 'concurrent-secret')
+        self.assertEqual((m.BASE/'auth.json').read_bytes(), self.active)
 
     def test_query_isolated_and_rotated_credential_persisted_without_changing_active(self):
         with patch.object(m, 'RPC', self.rpc()): result = self.api.query('1', self.revision)
@@ -647,8 +982,9 @@ class ProfileTests(unittest.TestCase):
             uploaded = m.BASE/'remodex_uploads/replacement.json'
             m.save_json(uploaded, credential('other-account', 'new-authorization'))
             revision = self.api.status()['profiles'][0]['revision']
-            self.api.import_profile('1', revision, str(uploaded))
-            self.assertIsNone(self.api.status()['profiles'][0]['lastMaintenance'])
+            with patch.object(m, 'RPC', self.rpc()):
+                self.api.import_profile('1', revision, str(uploaded))
+            self.assertEqual(self.api.status()['profiles'][0]['lastMaintenance']['status'], 'validated')
             self.assertEqual(self.api.maintenance(dry=True)['results'][0]['status'], 'would_refresh')
 
     def test_ansi_401_and_revoked_access_alone_do_not_pause_refresh(self):
@@ -659,8 +995,9 @@ class ProfileTests(unittest.TestCase):
                                b'Failed to refresh token \x1b[3mstatus\x1b[0m\x1b[2m=\x1b[0m401 Unauthorized')
         with patch.object(m, 'RPC', Unauthorized), self.assertRaises(api.ProfileError) as caught:
             self.api.refreshToken('1', self.revision)
-        self.assertEqual(caught.exception.code, 'TOKEN_REFRESH_UNCONFIRMED')
-        self.assertEqual(self.api.error(caught.exception)['runtime']['httpStatuses'], ['401'])
+        self.assertEqual(caught.exception.code, 'TOKEN_REFRESH_HTTP_REJECTED')
+        self.assertEqual(self.api.error(caught.exception)['httpStatuses'], ['401'])
+        self.assertEqual(self.api.error(caught.exception)['cause']['code'], 'TOKEN_REFRESH_UNCONFIRMED')
         self.assertFalse(list((m.STATE/'refresh-revocations').glob('*.json')))
 
     def test_explicit_refresh_log_persists_revocation_with_original_diagnostic(self):
@@ -843,7 +1180,7 @@ class ProfileTests(unittest.TestCase):
             result = self.api.maintenance()
             failed = next(row for row in result['results'] if row['profile'] == '1')
             self.assertEqual(failed['diagnostic']['rpc']['code'], 403)
-            self.assertEqual(failed['diagnostic']['stage'], 'refresh_account')
+            self.assertEqual(failed['diagnostic']['stage'], 'refresh_request')
             self.assertNotIn('expired', json.dumps(failed))
             with patch.object(m, 'RPC', side_effect=AssertionError('must not repeat')):
                 self.assertEqual(self.api.maintenance()['status'], 'waiting')
@@ -868,7 +1205,7 @@ class ProfileTests(unittest.TestCase):
             with self.assertRaises(OSError) as caught: self.api.refreshToken('1', self.revision)
         report = self.api.error(caught.exception)
         self.assertEqual(report['errno'], 28)
-        self.assertEqual(report['stage'], 'refresh_cleanup')
+        self.assertEqual(report['stage'], 'refresh_commit')
         self.assertEqual(target.read_bytes(), before)
         saved = list(m.STATE.glob('phone-quota-*/auth.json'))
         self.assertEqual(len(saved), 1)
@@ -901,7 +1238,7 @@ class ProfileTests(unittest.TestCase):
                 self.api.refreshToken('1', self.revision)
             detail = self.api.error(caught.exception)
             self.assertEqual(detail['rpc']['code'], code)
-            self.assertEqual(detail['stage'], 'refresh_account')
+            self.assertEqual(detail['stage'], 'refresh_request')
             self.assertNotIn('expired', json.dumps(detail))
         class Timeout(self.rpc()):
             def call(self, number, method, params):
@@ -919,8 +1256,9 @@ class ProfileTests(unittest.TestCase):
         with patch.object(m, 'RPC', Silent), self.assertRaises(api.ProfileError) as caught:
             self.api.refreshToken('1', self.revision)
         detail = self.api.error(caught.exception)
-        self.assertEqual(detail['code'], 'TOKEN_REFRESH_UNCONFIRMED')
-        self.assertEqual(detail['runtime']['httpStatuses'], ['403'])
+        self.assertEqual(detail['code'], 'TOKEN_REFRESH_HTTP_REJECTED')
+        self.assertEqual(detail['httpStatuses'], ['403'])
+        self.assertEqual(detail['cause']['runtime']['httpStatuses'], ['403'])
         self.assertNotIn('inactive-original', json.dumps(detail))
 
     def test_daily_waits_before_four_and_recovers_attempt_after_crash(self):
@@ -956,5 +1294,126 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(report['rpcCode'], 401)
         self.assertEqual(report['stage'], 'query_rate_limits')
         self.assertLess(len(json.dumps(report).encode()), 256 * 1024)
+
+    def test_refresh_history_keeps_each_attempt_phases_and_storage_evidence(self):
+        class Rotate(self.rpc()):
+            def call(self, number, method, params):
+                if method == 'getAuthStatus':
+                    m.save_json(self.work/'auth.json', credential('other-account', 'new-secret'))
+                return {}
+        with patch.object(m, 'RPC', Rotate):
+            result = self.api.refreshToken('1', self.revision)
+        detail = self.api.refresh_history.view(result['refreshOperationId'])['record']
+        self.assertEqual(detail['status'], 'refreshed')
+        self.assertEqual(detail['credentialOutcome'], 'verified_and_saved')
+        self.assertTrue(detail['after']['credentialsChanged'])
+        self.assertTrue({'refresh_request','refresh_verify','refresh_commit','refresh_committed'} <= {r['stage'] for r in detail['stages']})
+        revision = self.api.metadata('1', self.api.read(m.PROFILES/'1/auth.json')[1])['revision']
+        with patch.object(m, 'RPC', self.rpc()), self.assertRaises(api.ProfileError):
+            self.api.refreshToken('1', revision)
+        with patch.object(m, 'RPC', side_effect=AssertionError('reading history must not call Codex')):
+            rows = self.api.refresh_history.view()['records']
+            self.assertEqual(len(rows), 2)
+            self.assertEqual({r['status'] for r in rows}, {'failed','refreshed'})
+        self.assertNotIn('new-secret', json.dumps(detail))
+        self.assertNotIn('inactive-original', json.dumps(detail))
+        self.assertEqual((m.BASE/'auth.json').read_bytes(), self.active)
+
+    def test_refresh_history_failed_commit_does_not_claim_saved(self):
+        class Rotate(self.rpc()):
+            def call(self, number, method, params):
+                if method == 'getAuthStatus': m.save_json(self.work/'auth.json', credential('other-account','new-secret'))
+                return {}
+        atomic = m.atomic
+        def write(path, data):
+            if path == m.PROFILES/'1/auth.json': raise OSError(28, 'disk full')
+            return atomic(path, data)
+        with patch.object(m, 'RPC', Rotate), patch.object(m, 'atomic', side_effect=write), self.assertRaises(OSError):
+            self.api.refreshToken('1', self.revision)
+        row = self.api.refresh_history.records()[0]
+        self.assertEqual(row['status'],'failed')
+        self.assertEqual(row['diagnostic']['errno'],28)
+        self.assertEqual(row['diagnostic']['stage'],'refresh_commit')
+        self.assertFalse(row['after']['credentialsChanged'])
+        self.assertNotIn('credentialOutcome', row)
+        self.assertEqual(len(list(m.STATE.glob('phone-quota-*/auth.json'))),1)
+
+    def test_refresh_history_recovers_interruption_and_bounds_retention(self):
+        history = self.api.refresh_history
+        history.save({'id':'interrupted-fixture','profile':'1','startedAt':history.now(),'stage':'refresh_request','status':'running'})
+        history.recover()
+        row = history.records()[0]
+        self.assertEqual(row['status'],'interrupted')
+        self.assertEqual(row['diagnostic']['code'],'REFRESH_INTERRUPTED')
+        history.save({'id':'old-fixture','profile':'1','startedAt':'2000-01-01T00:00:00+00:00','stage':'refresh_request','status':'failed'})
+        history.prune()
+        self.assertEqual(len(history.records()),1)
+
+    def test_failure_recording_success_does_not_hide_that_credentials_were_committed(self):
+        class Rotate(self.rpc()):
+            def call(self, number, method, params):
+                if method == 'getAuthStatus': m.save_json(self.work/'auth.json', credential('other-account','new-secret'))
+                return {}
+        save = m.save_json
+        def write(path, data):
+            if path == m.STATE/'state.json' and data.get('profiles',{}).get('1',{}).get('last_success'):
+                raise OSError(28,'result metadata full')
+            return save(path, data)
+        with patch.object(m,'RPC',Rotate), patch.object(m,'save_json',side_effect=write), self.assertRaises(OSError):
+            self.api.refreshToken('1',self.revision)
+        row = self.api.refresh_history.records()[0]
+        self.assertEqual(row['status'],'failed')
+        self.assertEqual(row['diagnostic']['stage'],'refresh_record_result')
+        self.assertEqual(row['credentialOutcome'],'verified_and_saved')
+        self.assertTrue(row['after']['credentialsChanged'])
+
+    def test_refresh_history_logging_failure_keeps_primary_rpc_failure(self):
+        class Failure(self.rpc()):
+            def call(self, number, method, params):
+                if method == 'getAuthStatus': raise m.RpcError({'code':403,'message':'fixture denied'})
+                return {}
+        save = self.api.refresh_history.save
+        def write(record):
+            if record['stage'] != 'refresh_start': raise OSError(28,'journal disk full')
+            return save(record)
+        with patch.object(m,'RPC',Failure), patch.object(self.api.refresh_history,'save',side_effect=write), self.assertRaises(m.RpcError) as caught:
+            self.api.refreshToken('1', self.revision)
+        self.assertEqual(caught.exception.response['code'],403)
+        self.assertTrue(caught.exception.suppressed)
+
+    def test_legacy_failure_keeps_its_identity_after_a_new_success_and_diagnostics_are_bounded(self):
+        state = m.state_read()
+        state['profiles']['1'] = {'last_attempt': m.time.time(), 'last_result': {'status':'failed',
+            'diagnostic': {'code':'OLD_FAILURE','stage':'refresh_verify','message':'old fixture failure'}}}
+        m.save_json(m.STATE/'state.json', state)
+        legacy = self.api.refresh_history.view()['records'][0]
+        class Rotate(self.rpc()):
+            def call(self, number, method, params):
+                if method == 'getAuthStatus': m.save_json(self.work/'auth.json', credential('other-account','new-secret'))
+                return {}
+        with patch.object(m,'RPC',Rotate):
+            self.api.refreshToken('1',self.revision)
+        rows = self.api.refresh_history.view()['records']
+        self.assertTrue(any(row['id'] == legacy['id'] and row['status'] == 'failed' for row in rows))
+        history = self.api.refresh_history
+        row = {'id':'bounded-fixture','profile':'1','startedAt':history.now(),'status':'failed','stage':'refresh_request',
+               'diagnostic':{'code':'HTTP_REJECTED','httpStatuses':['403'],'stage':'refresh_request','stack':'x'*600000}}
+        history.save(row)
+        stored = json.loads((history.root/'bounded-fixture.json').read_text())
+        self.assertTrue(stored['diagnostic']['truncated'])
+        self.assertEqual(stored['diagnostic']['httpStatuses'],['403'])
+        self.assertLess((history.root/'bounded-fixture.json').stat().st_size, 270000)
+
+    def test_daily_history_survives_next_day_failure_and_read_does_not_erase_failure(self):
+        from datetime import datetime
+        now = datetime(2026,11,19,4,1,tzinfo=m.BEIJING).timestamp()
+        with patch.object(m,'RPC',self.rpc()), patch.object(m.time,'time',return_value=now):
+            self.api.maintenance()
+            self.api.maintenance()
+        with patch.object(m,'RPC',self.rpc()), patch.object(m.time,'time',return_value=now+86400):
+            self.api.maintenance()
+        self.assertEqual(len(list((m.STATE/'refresh-daily').glob('*.json'))),2)
+        self.assertEqual(len(self.api.refresh_history.records()),2)
+        self.assertEqual(self.api.status()['profiles'][0]['lastMaintenance']['status'],'failed')
 
 if __name__ == '__main__': unittest.main()

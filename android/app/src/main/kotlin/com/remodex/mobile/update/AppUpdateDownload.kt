@@ -13,6 +13,15 @@ internal suspend fun downloadAppUpdate(
     update: AppUpdateManifest,
     destination: File,
     onProgress: (Long) -> Unit,
+) = com.remodex.mobile.core.notification.BackgroundSessionWork.gate.withWork {
+    downloadActiveAppUpdate(client, update, destination, onProgress)
+}
+
+private suspend fun downloadActiveAppUpdate(
+    client: OkHttpClient,
+    update: AppUpdateManifest,
+    destination: File,
+    onProgress: (Long) -> Unit,
 ) = withContext(Dispatchers.IO) {
     val call = client.newCall(Request.Builder().url(updateHttpUrl(update.apkUrl)).build())
     val cancellation = launch(start = CoroutineStart.UNDISPATCHED) {

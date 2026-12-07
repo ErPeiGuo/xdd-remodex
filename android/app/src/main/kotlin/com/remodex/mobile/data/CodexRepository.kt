@@ -39,6 +39,8 @@ private val emptyFollowUps = kotlinx.coroutines.flow.MutableStateFlow<Map<String
 private val emptyPredictions = kotlinx.coroutines.flow.MutableStateFlow<Map<String, ComposerPrediction>>(emptyMap())
 
 interface CodexRepository {
+    /** Deliberate local sleep, not logout or interruption of a remote turn. */
+    suspend fun sleepInBackground() = disconnect()
     val threadFollowUps: StateFlow<Map<String, List<ThreadFollowUp>>> get() = emptyFollowUps
     suspend fun performFollowUp(threadId: String, row: ThreadFollowUp): Unit = throw UnsupportedOperationException()
     val conversationEvents: kotlinx.coroutines.flow.Flow<Pair<String, Map<String, JSONValue>>>
@@ -249,12 +251,18 @@ interface CodexRepository {
         force: Boolean = false,
     )
 
+    suspend fun reconcileEditedConversation(threadId: String, removedTurnId: String) = refreshConversation(threadId)
+
     suspend fun refreshConversation(threadId: String) = syncThreadHistory(threadId, force = true)
 
     /** Loads the next older [thread/read] page when the bridge/runtime exposes a cursor. */
     suspend fun loadOlderThreadHistory(threadId: String) {
         syncThreadHistory(threadId, force = true)
     }
+
+    /** Pin the reader while scrolling; reclaim confirmed history only after returning to latest. */
+    suspend fun retainHistoryWindow(threadId: String, reading: Boolean, readerId: String? = null) {}
+    suspend fun releaseHistoryWindow(threadId: String, readerId: String) {}
 
     suspend fun sendRequest(
         method: String,
@@ -352,6 +360,7 @@ interface CodexRepository {
         skillMentions: List<CodexTurnSkillMention> = emptyList(),
         fileMentions: List<CodexTurnMention> = emptyList(),
         collaborationMode: CodexCollaborationModeKind? = null,
+        localMessageId: String? = null,
     )
 
     /** Adds user input to the active regular turn (`turn/steer`). */

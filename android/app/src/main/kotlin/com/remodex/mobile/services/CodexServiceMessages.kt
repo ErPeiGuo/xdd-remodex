@@ -143,6 +143,27 @@ internal fun CodexService.dispatchIncomingRpc(message: RPCMessage) {
                 }
             }
         }
+        if (method == "thread/reverted") {
+            message.params?.objectValue?.get("threadId")?.stringValue?.let { id ->
+                val generation = connectionGeneration
+                predictionStore.invalidate(id)
+                val removedTurn = message.params?.objectValue?.get("beforeTurnId")?.stringValue
+                if (!removedTurn.isNullOrBlank()) messageTimelineStore.markTurnRemoved(id, removedTurn)
+                historyReversions.compute(id) { _, prior -> prior.orEmpty() + messagesByThread.value[id].orEmpty().map { it.id } }
+                loadingHistory.remove(id)
+                hydratedThreadIds.remove(id)
+                _threadHistoryPaginationByThread.value = _threadHistoryPaginationByThread.value - id
+                scope.launch {
+                    try {
+                        if (sessionReady && connectionGeneration == generation) {
+                            if (!removedTurn.isNullOrBlank()) messageTimelineStore.removeTurnMessages(id, removedTurn)
+                            if (_activeThreadId.value == id) syncThreadHistoryInternal(id, force = true, replaceInFlight = true)
+                        }
+                    } catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
+                    catch (failure: Exception) { Log.e("RemodexHistory", "operation=thread/reverted thread=$id", failure) }
+                }
+            }
+        }
         if (method in setOf("thread/replaced", "thread/archived", "thread/unarchived", "thread/deleted")) {
             message.params?.objectValue?.get("threadId")?.stringValue?.takeIf { it.isNotBlank() }?.let { id ->
                 val generation = connectionGeneration
@@ -201,7 +222,14 @@ internal fun CodexService.dispatchIncomingRpc(message: RPCMessage) {
             val params = message.params?.objectValue
             val id = params?.get("threadId")?.stringValue
             val settings = params?.get("threadSettings")?.objectValue
-            if (id != null && settings != null) observeExecution(id, settings)
+            if (id != null && settings != null) {
+                observeExecution(id, settings)
+                if (!supportsSettingsSync && method == "thread/settings/updated") synchronized(threadRuntimeSelection) {
+                    threadRuntimeSelection.observeSnapshot(id, runtimeSelectionForThread(id), settings,
+                        threadRuntimeSelection.snapshotVersion(id))
+                    syncActiveThreadRuntimeSelection()
+                }
+            }
         }
         if (supportsSettingsSync && method == "remodex/runtimeSettings/updated") {
             val p = message.params?.objectValue

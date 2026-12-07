@@ -162,6 +162,7 @@ private abstract class TestRepository : CodexRepository, EmptyTrustedDeviceCodex
         skillMentions: List<CodexTurnSkillMention>,
         fileMentions: List<CodexTurnMention>,
         collaborationMode: CodexCollaborationModeKind?,
+        localMessageId: String?,
     ) = error("unused")
     override suspend fun steerTurn(
         threadId: String,

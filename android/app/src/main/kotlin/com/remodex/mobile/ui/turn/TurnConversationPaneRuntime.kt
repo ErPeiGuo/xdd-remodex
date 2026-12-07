@@ -25,16 +25,16 @@ private fun reasoningEffortMenuLabel(
             "medium", "mid" -> titles.medium
             "high" -> titles.high
             "xhigh", "extra_high" -> titles.xhigh
+            "none" -> "None"
+            "minimal" -> "Minimal"
+            "max" -> "Max"
+            "ultra" -> "Ultra"
             else -> null
         }
     return if (knownTitle != null) {
         knownTitle to desc.takeIf { it.isNotEmpty() }
     } else {
-        val label =
-            desc.ifBlank {
-                effortId.replaceFirstChar { it.uppercaseChar() }
-            }
-        label to null
+        effortId.replaceFirstChar { it.uppercaseChar() } to desc.takeIf { it.isNotEmpty() }
     }
 }
 

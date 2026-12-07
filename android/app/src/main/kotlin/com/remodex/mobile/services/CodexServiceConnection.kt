@@ -22,6 +22,9 @@ internal suspend fun CodexService.connectImpl(
     token: String,
     role: String?,
 ) = connectionLifecycleMutex.withLock { withContext(Dispatchers.IO) {
+    if (com.remodex.mobile.core.notification.BackgroundSessionWork.gate.isSleeping) {
+        throw CancellationException("Connection suspended while the app is idle in background")
+    }
     withContext(NonCancellable) { resetBridgeSession(preservePresentationState = true) }
     _connectionState.value = ConnectionState.Connecting
     controlMux = SecureControlMultiplexer(json) { }
@@ -95,6 +98,11 @@ internal suspend fun CodexService.disconnectImpl(preservePresentationState: Bool
     connectionLifecycleMutex.withLock { withContext(NonCancellable + Dispatchers.IO) {
         closingByClient = true
         try {
+            if (sessionReady) try {
+                sendNotificationImpl("remodex/aiSessions/catalog/clear", null)
+            } catch (error: Exception) {
+                android.util.Log.w("RemodexAiCatalog", "catalog/clear before disconnect failed", error)
+            }
             resetBridgeSession(preservePresentationState = preservePresentationState)
             _connectionState.value = ConnectionState.Offline
         } finally {
@@ -105,6 +113,7 @@ internal suspend fun CodexService.disconnectImpl(preservePresentationState: Bool
 internal suspend fun CodexService.setActiveThreadIdImpl(threadId: String?) {
     _activeThreadId.value = threadId?.trim()?.takeIf { it.isNotEmpty() }
     val id = _activeThreadId.value
+    messageTimelineStore.retainHistoryWindow(id, reading = false)
     syncActiveThreadRuntimeSelection()
     persistActiveThreadId(id)
     if (id != null && sessionReady) {
@@ -168,6 +177,7 @@ internal suspend fun CodexService.resetBridgeSession(preservePresentationState: 
     supportsSettingsSync = false
     incomingRouter.resetCaches()
     if (!preservePresentationState) {
+        historyReversions.clear()
         commandExecutionDetailsStore.clear()
     }
     wireJob?.cancelAndJoin()

@@ -1,4 +1,5 @@
 package com.remodex.mobile.ui.settings
+import androidx.lifecycle.repeatOnLifecycle
 
 import com.remodex.mobile.ui.theme.RemodexAlertDialog
 import androidx.compose.foundation.layout.*
@@ -60,7 +61,12 @@ internal fun AuthProfilesSection(state: AuthProfilesState, files: AuthFileAction
     var selection by remember { mutableStateOf<AuthProfile?>(null) }
     var detailId by rememberSaveable { mutableStateOf<String?>(null) }
     var now by remember { mutableStateOf(Instant.now()) }
-    LaunchedEffect(Unit) { while (true) { now = Instant.now(); delay(60_000) } }
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(lifecycle) {
+        lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
+            while (true) { now = Instant.now(); delay(60_000) }
+        }
+    }
     val locale = LocalConfiguration.current.locales[0]
     fun date(value: Instant?) = value?.let { formatUsageCalendarTime(it, now, locale = locale) } ?: "—"
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {

@@ -1,4 +1,5 @@
 package com.remodex.mobile.ui.pet
+import androidx.lifecycle.repeatOnLifecycle
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -85,14 +86,17 @@ fun PetCompanionOverlay(
         }
     }
 
-    LaunchedEffect(isEnabled, isConnected, isSessionReady) {
+    val statusLifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(isEnabled, isConnected, isSessionReady, statusLifecycle) {
         if (!isEnabled || !isConnected || !isSessionReady) {
             store.updateStatus(PetCompanionStatusSnapshot.idle)
             return@LaunchedEffect
         }
-        while (isActive) {
-            store.updateStatus(PetCompanionStatusLogic.snapshot(repository))
-            delay(1_000)
+        statusLifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
+            while (isActive) {
+                store.updateStatus(PetCompanionStatusLogic.snapshot(repository))
+                delay(1_000)
+            }
         }
     }
 
@@ -324,14 +328,17 @@ private fun PetSpriteFrame(
         }
     var frameIndex by remember(phase) { mutableStateOf(0) }
 
-    LaunchedEffect(phase, atlas) {
+    val spriteLifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(phase, atlas, spriteLifecycle) {
         frameIndex = 0
         if (atlas == null) return@LaunchedEffect
-        while (isActive) {
-            val durations = phase.frameDurationsMs
-            val delayMs = durations.getOrElse(frameIndex % durations.size) { 140L }
-            delay(delayMs)
-            frameIndex = (frameIndex + 1) % phase.frameCount.coerceAtLeast(1)
+        spriteLifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
+            while (isActive) {
+                val durations = phase.frameDurationsMs
+                val delayMs = durations.getOrElse(frameIndex % durations.size) { 140L }
+                delay(delayMs)
+                frameIndex = (frameIndex + 1) % phase.frameCount.coerceAtLeast(1)
+            }
         }
     }
 

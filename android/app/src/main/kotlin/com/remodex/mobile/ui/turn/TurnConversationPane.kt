@@ -235,6 +235,23 @@ fun TurnConversationPane(
     var composerAttachments by attachmentState
 
     var mentionChips by remember(threadId) { mutableStateOf<List<ComposerMentionChipPayload>>(emptyList()) }
+    val sentEditKey = "sent-message-edit:${currentTrustedMacDeviceId}:$threadId"
+    var sentEditJson by remember(threadId, currentTrustedMacDeviceId) { mutableStateOf(AppContainer.secureStore.readString(sentEditKey)) }
+    fun saveSentEdit(value: SentMessageEditDraft?) {
+        sentEditJson = value?.encoded()
+        if (value == null) AppContainer.secureStore.deleteValue(sentEditKey)
+        else AppContainer.secureStore.writeString(sentEditKey, value.encoded())
+    }
+    var sentEditOpen by rememberSaveable(threadId, currentTrustedMacDeviceId) { mutableStateOf(false) }
+    val sentEdit = remember(sentEditJson) { sentEditJson?.let(SentMessageEditDraft::decode) }
+    val editingSentMessage = sentEditOpen && sentEdit != null
+    var sentEditBlock by rememberSaveable(threadId, currentTrustedMacDeviceId) { mutableStateOf(0) }
+    val sentEditor = key(threadId, currentTrustedMacDeviceId) {
+        rememberSentMessageEditor(repository, sentEdit, editingSentMessage, onChange = ::saveSentEdit,
+            persistBeforeSubmit = { value -> kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                AppContainer.secureStore.writeStringDurably(sentEditKey, value.encoded())
+            } }, onComplete = { saveSentEdit(null); sentEditOpen = false })
+    }
     var editFocusId by remember(threadId) { mutableStateOf<String?>(null) }
     var availableSkills by remember(threadId) { mutableStateOf<List<SkillAutocompleteSuggestion>>(emptyList()) }
     var availablePlugins by remember(threadId) { mutableStateOf<List<CodexPluginMetadata>>(emptyList()) }
@@ -664,6 +681,18 @@ fun TurnConversationPane(
             assistantUndoChangeSetsByMessageId(messages = messages, changeSets = threadChangeSets)
         }
     var shouldAutoFollowBottom by rememberSaveable(threadId) { mutableStateOf(true) }
+    val historyReaderId = remember(threadId) { java.util.UUID.randomUUID().toString() }
+    LaunchedEffect(repository, threadId, historyReaderId) {
+        try {
+            snapshotFlow { !shouldAutoFollowBottom }.distinctUntilChanged().collect {
+                repository.retainHistoryWindow(threadId, reading = it, readerId = historyReaderId)
+            }
+        } finally {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                repository.releaseHistoryWindow(threadId, historyReaderId)
+            }
+        }
+    }
     var readingEarlier by remember(threadId) { mutableStateOf(false) }
     var visibleTailCount by rememberSaveable(threadId) { mutableIntStateOf(TIMELINE_INITIAL_RENDER_TAIL) }
     var firstRenderedMessageId by rememberSaveable(threadId) { mutableStateOf<String?>(null) }
@@ -792,6 +821,7 @@ fun TurnConversationPane(
         historyRevision > 0 && receivedHistory.asReversed().none { it.hasConversationContent() }
     }
     var seekFailure by remember(threadId, currentTrustedMacDeviceId, historyRevision) { mutableStateOf<String?>(null) }
+    var seekFinished by remember(threadId, currentTrustedMacDeviceId, historyRevision) { mutableStateOf(false) }
     LaunchedEffect(repository, threadId, currentTrustedMacDeviceId, historyRevision, ready, conversationVisible) {
         if (!ready || !conversationVisible || !seekConversation) return@LaunchedEffect
         seekFailure = null
@@ -806,6 +836,7 @@ fun TurnConversationPane(
                     repository.olderHistoryErrorByThread.value[threadId]?.let { error(it) }
                 },
             )
+            seekFinished = true
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
@@ -815,7 +846,7 @@ fun TurnConversationPane(
             }
         }
     }
-    val seekingContent = seekConversation && canLoadOlderRemoteHistory && seekFailure == null &&
+    val seekingContent = !seekFinished && seekConversation && canLoadOlderRemoteHistory && seekFailure == null &&
         presentation.messages.asReversed().none { it.hasConversationContent() }
     val expectedHistoryWindow = remember(receivedHistory, firstRenderedMessageId, visibleTailCount, shouldAutoFollowBottom) {
         receivedHistory.drop(timelineWindowStartIndex(receivedHistory, firstRenderedMessageId, visibleTailCount, shouldAutoFollowBottom))
@@ -1171,6 +1202,7 @@ fun TurnConversationPane(
                     skillMentions = skillMentions,
                     fileMentions = fileMentions,
                     collaborationMode = collaborationMode,
+                    localMessageId = requestId,
                 )
             }
                 .onSuccess {
@@ -1239,6 +1271,12 @@ fun TurnConversationPane(
 
     val imeBottomInset = WindowInsets.ime.asPaddingValues().calculateBottomPadding()
     var compactComposer by remember(threadId) { mutableStateOf(false) }
+    LaunchedEffect(editingSentMessage, sentEdit?.fingerprint, sentEditBlock) {
+        if (editingSentMessage && sentEdit?.fingerprint != null && !sentEdit.submitted) {
+            compactComposer = false
+            editFocusId = "sent-edit:${sentEdit.requestId}:$sentEditBlock"
+        }
+    }
     var composerHeightPx by remember { androidx.compose.runtime.mutableIntStateOf(0) }
     val density = LocalDensity.current
     val keyboardHeightPx by rememberUpdatedState(with(density) { imeBottomInset.toPx() })
@@ -1284,7 +1322,7 @@ fun TurnConversationPane(
     // The bridge returns only the latest successful turn for each conversation.
     val predictionThreadKey = "${currentTrustedMacDeviceId.orEmpty()}|$threadId"
     val prediction = currentSuggestion?.takeIf { repository.composerPredictions.value[threadId] == it }
-    val canFillPrediction = ready && !sending && !hasComposerDraftContent &&
+    val canFillPrediction = !editingSentMessage && !sentEditor.busy && ready && !sending && !hasComposerDraftContent &&
         !composerLocks.textInputLocked && draft.isEmpty() && loadedDraftKey == predictionThreadKey
     val dismissedPredictions = remember(context) { context.getSharedPreferences("composer_prediction_dismissals", android.content.Context.MODE_PRIVATE) }
     var predictionDismissed by remember(predictionThreadKey, prediction?.sourceTurnId) {
@@ -1330,6 +1368,15 @@ fun TurnConversationPane(
                     MessageList(
                         presentation = presentation,
                         activityTimings = activityTimings,
+                        editableMessageId = if (!isThreadRunning && !sending && !sentEditor.busy && ready) remember(messages) { latestEditableMessage(messages)?.id } else null,
+                        onEditMessage = { message ->
+                            if (!isThreadRunning && !sending && !sentEditor.busy) {
+                                if (sentEditJson == null) saveSentEdit(SentMessageEditDraft(threadId, requireNotNull(message.turnId), message.itemId))
+                                sentEditBlock = 0
+                                sentEditOpen = true
+                                compactComposer = false
+                            }
+                        },
                         showEmptyContent = initialHistoryPhase == HistoryLoadingPhase.Ready,
                         listState = listState,
                         predictionFooter = if (predictionArrival != null && prediction != null) {
@@ -1579,7 +1626,7 @@ fun TurnConversationPane(
             com.remodex.mobile.ui.turn.QueuedDraftsCard(
                 previews = queuedDraftPreviews,
                 totalCount = queuedDraftCount,
-                canRestore = canRestoreQueuedDrafts,
+                canRestore = canRestoreQueuedDrafts && !editingSentMessage,
                 error = queueErrors[threadId], onRetry = repository::refreshTurnQueue,
                 canSteer = ready && activeTurnId != null && !sending, enabled = !sending,
                 onSteer = { id -> activeTurnId?.let { turn -> queueAction {
@@ -1587,7 +1634,7 @@ fun TurnConversationPane(
                 } } },
                 onRestore = { draftId ->
                     queueAction {
-                        if (!canRestoreQueuedDrafts) {
+                        if (!canRestoreQueuedDrafts || editingSentMessage) {
                             lastError = queuedDraftRestoreBlockedMessage
                             return@queueAction
                         }
@@ -1816,21 +1863,47 @@ fun TurnConversationPane(
                     )
                 }
                 TurnComposerBar(
-                    compact = compactComposer,
+                    compact = compactComposer && !editingSentMessage,
+                    inputReadOnly = editingSentMessage && (sentEdit?.submitted == true || sentEditor.busy),
+                    primaryActionBusy = editingSentMessage && sentEditor.busy,
+                    primaryActionDescription = if (editingSentMessage) stringResource(when {
+                        sentEdit?.accepted == true -> R.string.message_edit_refresh
+                        sentEdit?.submitted == true -> R.string.message_edit_verify
+                        else -> R.string.message_edit_send
+                    }) else null,
+                    auxiliaryActionsEnabled = !editingSentMessage,
+                    composerHeader = if (sentEdit != null) { {
+                        if (editingSentMessage) SentMessageEditHeader(sentEdit, sentEditor, sentEditBlock,
+                            onBlock = { sentEditBlock = it }, onCancel = {
+                                if (!sentEdit.submitted) saveSentEdit(null)
+                                sentEditOpen = false
+                                editFocusId = "restore-normal-draft"
+                            })
+                        else Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                            if (!sentEdit.submitted) TextButton(onClick = { saveSentEdit(null) }) { Text(stringResource(R.string.message_edit_discard)) }
+                            TextButton(enabled = !sentEditor.busy && (!isThreadRunning || sentEdit.submitted), onClick = {
+                                sentEditOpen = true; compactComposer = false
+                            }) { Text(stringResource(R.string.message_edit_resume)) }
+                        }
+                    } } else null,
                     editFocusId = editFocusId,
                     onEditFocused = { editFocusId = null },
                     isFollowUp = messages.isNotEmpty(),
                     onExpand = { compactComposer = false },
-                    draft = draft,
-                    onOpenPrediction = openPrediction.takeIf { prediction != null },
-                    attachments = composerAttachments,
-                    model = composerModel,
-                    isPlanModeEnabled = isPlanModeEnabled,
+                    draft = if (editingSentMessage) sentEdit!!.composerText(sentEditBlock) else draft,
+                    onOpenPrediction = openPrediction.takeIf { prediction != null && !editingSentMessage },
+                    attachments = if (editingSentMessage) emptyList() else composerAttachments,
+                    model = if (editingSentMessage) sentEdit!!.composerModel(ready, sentEditor.busy, isThreadRunning) else composerModel,
+                    isPlanModeEnabled = isPlanModeEnabled && !editingSentMessage,
                     runtimeControls = runtimeControls,
-                    mentionChips = mentionChips,
-                    autocomplete = autocompleteState,
+                    mentionChips = if (editingSentMessage) emptyList() else mentionChips,
+                    autocomplete = if (editingSentMessage) null else autocompleteState,
                     modifier = Modifier.fillMaxWidth().onSizeChanged { composerHeightPx = it.height },
             onDraftChange = { next ->
+                if (editingSentMessage) {
+                    saveSentEdit(sentEdit!!.withComposerText(sentEditBlock, next))
+                    return@TurnComposerBar
+                }
                 if (draft.isEmpty() && next.isNotEmpty()) {
                     dismissPredictionPreview()
                     repository.dismissPredictionForTyping(threadId)
@@ -1944,6 +2017,10 @@ fun TurnConversationPane(
             },
             onStopTurn = { stopActiveTurn() },
             onSend = {
+                if (editingSentMessage) {
+                    sentEditor.submit()
+                    return@TurnComposerBar
+                }
                 lastError = null
                 val petSlashCommand = parsePetSlashCommand(draft)
                 if (petSlashCommand != null) {

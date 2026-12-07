@@ -3,6 +3,7 @@ package com.remodex.mobile.core.persistence
 import android.content.Context
 import com.remodex.mobile.core.model.CodexMessage
 import com.remodex.mobile.core.model.CodexMessageKind
+import com.remodex.mobile.core.model.HistoryMemoryPolicy
 import com.remodex.mobile.core.security.CodexSecureKeys
 import com.remodex.mobile.core.security.SecureStore
 import java.io.File
@@ -52,11 +53,12 @@ class CodexMessagePersistence(
     ): Map<String, List<CodexMessage>> {
         val tid = lastActiveThreadId?.trim()?.takeIf { it.isNotEmpty() } ?: return emptyMap()
         val limit = tailLimit.coerceAtLeast(1)
-        loadThread(tid, macDeviceId)?.let { messages ->
-            return mapOf(tid to messages.takeLast(limit))
-        }
         loadTailCache(macDeviceId)[tid]?.let { messages ->
-            return mapOf(tid to messages.takeLast(limit))
+            return mapOf(tid to HistoryMemoryPolicy.tail(messages, limit))
+        }
+        // Legacy fallback only: normal startup must not decode the full per-thread archive.
+        loadThread(tid, macDeviceId)?.let { messages ->
+            return mapOf(tid to HistoryMemoryPolicy.tail(messages, limit))
         }
         return emptyMap()
     }
@@ -194,7 +196,7 @@ class CodexMessagePersistence(
         value: Map<String, List<CodexMessage>>,
         macDeviceId: String? = null,
     ) {
-        val tails = value.mapValues { (_, messages) -> messages.takeLast(DEFAULT_TAIL_CACHE_LIMIT) }
+        val tails = value.mapValues { (_, messages) -> HistoryMemoryPolicy.tail(messages, DEFAULT_TAIL_CACHE_LIMIT) }
         val plaintext = json.encodeToString(mapSerializer, tails).toByteArray(Charsets.UTF_8)
         val key = messageHistoryKey()
         val encrypted = MessageHistoryAesGcm.encrypt(plaintext, key)

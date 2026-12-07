@@ -129,6 +129,8 @@ internal class AuthProfilesState(private val repository: CodexRepository) {
 
     var supportsTokenRefresh by mutableStateOf(false); private set
     var supportsManagement by mutableStateOf(false); private set
+    var supportsValidatedImport by mutableStateOf(false); private set
+    val authEditorHost get() = repository.currentTrustedMacDeviceId.value
     var supportsManualRestart by mutableStateOf(false); private set
     var runtimeControl by mutableStateOf<Map<String, JSONValue>>(emptyMap()); private set
     private var supportsProgress = false
@@ -176,7 +178,7 @@ internal class AuthProfilesState(private val repository: CodexRepository) {
 
     private suspend fun request(action: String, profile: AuthProfile? = null, extra: Map<String, JSONValue> = emptyMap()): Map<String, JSONValue> {
         val params = profile?.let { mapOf("profile" to JSONValue.Str(it.id), "revision" to JSONValue.Str(it.revision)) }.orEmpty() + extra
-        val response = withTimeoutOrNull(if (action == "query" || action == "refreshToken") 250_000L else 30_000L) {
+        val response = withTimeoutOrNull(if (action in setOf("query", "refreshToken", "import")) 250_000L else 30_000L) {
             repository.sendRequest("account/profiles/$action", JSONValue.Obj(params))
         } ?: throw java.util.concurrent.TimeoutException("account/profiles/$action stage=request; result unknown, refresh before retry")
         response.error?.let { throw com.remodex.mobile.core.error.CodexServiceError.RpcFailure(it) }
@@ -276,6 +278,7 @@ internal class AuthProfilesState(private val repository: CodexRepository) {
         if (expected != null && expected != pendingOperationId) throw CancellationException("Account switch verification superseded")
         supportsTokenRefresh = p["supportsTokenRefresh"]?.boolValue == true
         supportsManagement = managed
+        supportsValidatedImport = p["supportsValidatedImport"]?.boolValue == true
         supportsManualRestart = p["supportsManualRestart"]?.boolValue == true
         runtimeControl = p["runtimeControl"]?.objectValue.orEmpty()
         supportsProgress = p["supportsRestartProgress"]?.boolValue == true
@@ -430,19 +433,32 @@ internal class AuthProfilesState(private val repository: CodexRepository) {
         reloadAfterChange("remove")
     }
 
-    suspend fun importFile(id: String, revision: String, name: String? = null, openInput: () -> InputStream) = fileOperation(if (revision == "missing") "add:$id" else "import:$id") {
+    suspend fun importFile(id: String, revision: String, name: String? = null, openInput: () -> InputStream): Boolean {
+      var saved = false
+      val host = authEditorHost
+      fun verifyHost() { check(authEditorHost == host) { "Authorization import belongs to another host" } }
+      fileOperation(if (revision == "missing") "add:$id" else "import:$id") {
+        verifyHost()
         check(supportsManagement && !switching) { "File management unavailable or account switch still pending" }
+        check(supportsValidatedImport) { "Update the bridge to support validated authorization imports" }
         // Read a bounded credential file without parsing or logging its contents.
         val bytes = withContext(Dispatchers.IO) { openInput().use(::readAuthImport) }
         try {
+            validateAuthEditorBytes(bytes)
+            verifyHost()
             val uploaded = bytes.inputStream().use { WorkspaceFileUploadService(repository).upload("auth.json", bytes.size.toLong(), it) {} }
+            verifyHost()
             val args = mutableMapOf<String, JSONValue>("sourcePath" to JSONValue.Str(uploaded.path))
             if (name != null) args["displayName"] = JSONValue.Str(name)
             val result = request("import", AuthProfile(id, revision, ""), args)
-            require(result["status"]?.stringValue == "imported" && result["profile"]?.stringValue == id) { "stage=import_acknowledgement: profile or status mismatch" }
+            verifyHost()
+            require(result["status"]?.stringValue == "imported" && result["profile"]?.stringValue == id && result["validated"]?.boolValue == true) { "stage=import_acknowledgement: profile, status or validation mismatch" }
             quota = quota - id
             reloadAfterChange("import")
+            saved = true
         } finally { bytes.fill(0) }
+      }
+      return saved
     }
 
     suspend fun exportFile(profile: AuthProfile, save: suspend (WorkspaceFileTransferService, WorkspaceFileInfo, String) -> Unit) = fileOperation("export:${profile.id}") {
@@ -492,6 +508,16 @@ internal class AuthProfilesState(private val repository: CodexRepository) {
         val updated = AuthProfile.decode(result["profileInfo"] ?: error("refreshToken: profileInfo missing"))
         require(updated.id == profile.id) { "refreshToken: authorization file mismatch" }
         applyProfile(updated)
+        // The acknowledged refresh verifies and saves this credential. Updating only
+        // profileInfo left the old lastMaintenance failure attached to the same card.
+        // Keep other profiles, quota errors and historical diagnostics untouched.
+        management = management?.let { status -> status.copy(
+            entries = status.entries.map { entry ->
+                if (entry.profile.id == updated.id) entry.copy(
+                    result = "refreshed", diagnostic = null, reason = null, refreshRevoked = false,
+                ) else entry
+            },
+        ) }
         lastRefreshed = updated
     }
 

@@ -102,6 +102,11 @@ internal val LocalComposerFocusTransfer = androidx.compose.runtime.compositionLo
 @Composable
 internal fun TurnComposerBar(
     draft: String,
+    inputReadOnly: Boolean = false,
+    primaryActionBusy: Boolean = false,
+    primaryActionDescription: String? = null,
+    auxiliaryActionsEnabled: Boolean = true,
+    composerHeader: (@Composable () -> Unit)? = null,
     compact: Boolean = false,
     editFocusId: String? = null,
     onEditFocused: () -> Unit = {},
@@ -272,9 +277,10 @@ internal fun TurnComposerBar(
         // Keep ongoing IME composition and the first-send focus handoff in the editor.
         val reading = compact &&
             fieldValue.composition == null && completeFocusTransfer == null && editFocusId == null && !focusAfterFill
-        val showSend = !reading && (draft.isNotBlank() || model.draftText.isNotBlank() || attachments.isNotEmpty())
-        val hasAction = actions.stopButtonVisible || actions.sendShowsProgress || showSend || onOpenPrediction != null
+        val showSend = !reading && (draft.isNotBlank() || model.draftText.isNotBlank() || attachments.isNotEmpty() || model.readyAttachmentCount > 0)
+        val hasAction = primaryActionBusy || actions.stopButtonVisible || actions.sendShowsProgress || showSend || onOpenPrediction != null
         Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) { composerEnvironment() }
+        composerHeader?.let { header -> Box(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) { header() } }
         RemodexComposerCapsuleChrome(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
         ) {
@@ -325,6 +331,7 @@ internal fun TurnComposerBar(
                                         .weight(1f),
                                 interactionSource = textInteractionSource,
                                 enabled = actions.textFieldEnabled,
+                                readOnly = inputReadOnly,
                                 minLines = 1,
                                 maxLines = 4,
                                 textStyle = inputStyle.copy(color = chat.inputText),
@@ -373,6 +380,7 @@ internal fun TurnComposerBar(
                             ) {
                                 UnifiedComposerModelRuntimeChip(
                                     runtimeControls = runtimeControls,
+                                    enabled = auxiliaryActionsEnabled,
                                     onOpenModelPicker = {
                                         modelSheetOpen = true
                                         onOpenModelPicker()
@@ -393,7 +401,9 @@ internal fun TurnComposerBar(
                     modifier = Modifier.align(Alignment.BottomEnd).size(48.dp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    if (actions.stopButtonVisible) {
+                    if (primaryActionBusy) {
+                        CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+                    } else if (actions.stopButtonVisible) {
                         FilledIconButton(
                             onClick = onStopTurn,
                             modifier = Modifier.size(36.dp),
@@ -421,7 +431,7 @@ internal fun TurnComposerBar(
                             shapes = IconButtonDefaults.shapes(),
                         ) {
                             Icon(painterResource(LucideR.drawable.lucide_ic_arrow_up),
-                                stringResource(R.string.turn_send_cd), Modifier.size(20.dp).graphicsLayer {
+                                primaryActionDescription ?: stringResource(R.string.turn_send_cd), Modifier.size(20.dp).graphicsLayer {
                                     scaleX = arrowScale.value
                                     scaleY = arrowScale.value
                                 })
@@ -436,7 +446,7 @@ internal fun TurnComposerBar(
                 // One touch target stays at the bottom start as the tools row unfolds.
                 ComposerAddButton(
                     modifier = Modifier.align(Alignment.BottomStart),
-                    enabled = !locks.runtimeControlsLocked,
+                    enabled = auxiliaryActionsEnabled && !locks.runtimeControlsLocked,
                     isPlanModeEnabled = isPlanModeEnabled,
                     onPickImages = onPickImages,
                     onPickFiles = onPickFiles,

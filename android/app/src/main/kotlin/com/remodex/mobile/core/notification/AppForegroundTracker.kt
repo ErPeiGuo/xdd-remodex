@@ -9,6 +9,8 @@ import androidx.lifecycle.ProcessLifecycleOwner
  * notifications that would duplicate in-app UI, matching iOS [CodexService.isAppInForeground].
  */
 object AppForegroundTracker {
+    private val _foreground = kotlinx.coroutines.flow.MutableStateFlow(false)
+    val foreground: kotlinx.coroutines.flow.StateFlow<Boolean> = _foreground
     @Volatile
     var isInForeground: Boolean = false
         private set
@@ -18,10 +20,12 @@ object AppForegroundTracker {
             object : DefaultLifecycleObserver {
                 override fun onStart(owner: LifecycleOwner) {
                     isInForeground = true
+                    _foreground.value = true
                 }
 
                 override fun onStop(owner: LifecycleOwner) {
                     isInForeground = false
+                    _foreground.value = false
                 }
             },
         )

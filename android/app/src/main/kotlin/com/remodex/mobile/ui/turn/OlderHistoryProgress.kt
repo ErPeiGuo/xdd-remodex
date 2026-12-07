@@ -18,11 +18,12 @@ internal suspend fun loadInitialConversationContent(
     loadPage: suspend () -> Unit,
 ) {
     val visited = mutableSetOf<JSONValue>()
-    while (messages().asReversed().none { it.hasConversationContent() }) {
+    while (visited.size < 2 && messages().asReversed().none { it.hasConversationContent() }) {
         val state = pagination() ?: return
         if (state.initialLoadRevision != revision) throw CancellationException("Conversation refresh superseded initial history search")
         if (!state.canLoadOlder) return
-        check(visited.add(requireNotNull(state.olderCursor))) { "Initial history repeated an older cursor after ${visited.size} pages" }
+        if (!state.requiresHistoryReload) check(visited.add(requireNotNull(state.recentGapCursor ?: state.olderCursor))) { "Initial history repeated an older cursor after ${visited.size} pages" }
+        else return // The explicit load action re-establishes the native cursor after eviction.
         loadPage()
         kotlinx.coroutines.yield()
     }
@@ -40,15 +41,15 @@ internal suspend fun loadOlderHistoryUntilVisibleProgress(
     val visited = mutableSetOf<JSONValue>()
     var pages = 0
     val completed = withTimeoutOrNull(timeoutMillis) {
-        while (true) {
+        while (pages < 4) {
             val state = pagination()
             if (state?.initialLoadRevision != revision) throw CancellationException("Older history load superseded by refresh")
             val rows = messages()
             val boundary = olderHistoryBoundary(rows, beforeMessageId)
-            if (olderConversationIndex(rows, boundary) != null) break
+            if (olderConversationIndex(rows, boundary) != null && state?.recentGapCursor == null) break
             if (state?.canLoadOlder != true) break
-            val cursor = state.olderCursor!!
-            if (!visited.add(cursor)) throw IllegalStateException("History load completed without cursor progress stage=older-history-progress pages=$pages")
+            val cursor = state.recentGapCursor ?: state.olderCursor
+            if (!state.requiresHistoryReload && (cursor == null || !visited.add(cursor))) throw IllegalStateException("History load completed without cursor progress stage=older-history-progress pages=$pages")
             loadPage()
             pages++
         }

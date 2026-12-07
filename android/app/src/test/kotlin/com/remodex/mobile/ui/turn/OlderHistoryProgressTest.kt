@@ -14,8 +14,8 @@ class OlderHistoryProgressTest {
     @Test fun openingToolHeavyTurnFindsAndDisplaysConversationWithoutAGesture() = runTest {
         fun activity(i: Int) = row(i).copy(role = CodexMessageRole.system,
             kind = if (i % 2 == 0) CodexMessageKind.commandExecution else CodexMessageKind.thinking)
-        var rows = (91..120).map(::activity)
-        var page = state("90")
+        var rows = (31..60).map(::activity)
+        var page = state("30")
         val cursors = mutableListOf<Int>()
         loadInitialConversationContent(1, { rows }, { page }) {
             val last = page.olderCursor!!.stringValue!!.toInt()
@@ -28,10 +28,10 @@ class OlderHistoryProgressTest {
                 page = state((last - 30).toString())
             }
         }
-        assertEquals(listOf(90, 60, 30, 0), cursors)
+        assertEquals(listOf(30, 0), cursors)
         assertEquals("earlier-turn", page.olderCursor?.stringValue)
         assertEquals("row-0", rows[timelineWindowStartIndex(rows, null, 48, true)].id)
-        assertEquals("row-0", rows[timelineWindowStartIndex(rows, "row-91", 48, false)].id)
+        assertEquals("row-0", rows[timelineWindowStartIndex(rows, "row-31", 48, false)].id)
         loadInitialConversationContent(1, { rows }, { page }) { fail("cached conversation should open immediately") }
     }
 
@@ -54,6 +54,29 @@ class OlderHistoryProgressTest {
             loadInitialConversationContent(1, { emptyList() }, { state("repeated") }) { }
         }
     }
+    @Test fun automaticOpeningStopsWithCursorAvailableInsteadOfScanningAllHistory() = runTest {
+        var page = state("0")
+        var calls = 0
+        loadInitialConversationContent(1, { emptyList() }, { page }) {
+            page = state((++calls).toString())
+        }
+        assertEquals(2, calls)
+        assertTrue(page.canLoadOlder)
+        assertEquals("2", page.olderCursor?.stringValue)
+    }
+
+    @Test fun oneGestureHasABoundedPageBudgetAndNextGestureCanContinue() = runTest {
+        var page = state("0")
+        var calls = 0
+        val load: suspend () -> Unit = { page = state((++calls).toString()) }
+        loadOlderHistoryUntilVisibleProgress("row-10", { listOf(row(10)) }, { page }, load)
+        assertEquals(4, calls)
+        assertEquals("4", page.olderCursor?.stringValue)
+        loadOlderHistoryUntilVisibleProgress("row-10", { listOf(row(10)) }, { page }, load)
+        assertEquals(8, calls)
+        assertTrue(page.canLoadOlder)
+    }
+
     private fun row(i: Int) = CodexMessage(id = "row-$i", threadId = "thread", role = CodexMessageRole.user,
         text = "$i", itemId = "item-$i", turnId = "turn", createdAt = Instant.EPOCH)
     private fun state(cursor: String?) = ThreadHistoryPaginationState(olderCursor = cursor?.let(JSONValue::Str), initialTurnsLoaded = true, initialLoadRevision = 1, usesItemPagination = true)

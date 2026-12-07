@@ -54,12 +54,14 @@ internal fun composerModelPopupOptions(state: TurnComposerRuntimeSelectorState):
 @Composable
 internal fun UnifiedComposerModelRuntimeChip(
     runtimeControls: TurnComposerRuntimeControlsState,
+    enabled: Boolean = true,
     onOpenModelPicker: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val keyboard = LocalSoftwareKeyboardController.current
     val showFastModeIcon = runtimeControls.serviceTier.selected.id != TURN_COMPOSER_RUNTIME_AUTO_ID
     AssistChip(
+        enabled = enabled,
         onClick = {
             keyboard?.hide()
             onOpenModelPicker()

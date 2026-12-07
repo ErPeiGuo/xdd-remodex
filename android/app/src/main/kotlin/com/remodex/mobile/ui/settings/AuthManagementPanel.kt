@@ -36,31 +36,17 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-internal class AuthFileActions(val chooseImport: (String, String, String?) -> Unit, val chooseExport: (AuthProfile) -> Unit)
+internal class AuthFileActions(val chooseImport: (String, String, String?) -> Unit, val chooseExport: (AuthProfile) -> Unit, val edit: (AuthProfile) -> Unit)
 
 @Composable
 internal fun rememberAuthFileActions(state: AuthProfilesState): AuthFileActions {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    // Retain the exact selected revision across the system document picker.
-    var importId by rememberSaveable { mutableStateOf<String?>(null) }
-    var importRevision by rememberSaveable { mutableStateOf<String?>(null) }
-    var importName by rememberSaveable { mutableStateOf<String?>(null) }
+    var editor by remember { mutableStateOf<AuthEditorTarget?>(null) }
     var exportId by rememberSaveable { mutableStateOf<String?>(null) }
     var exportRevision by rememberSaveable { mutableStateOf<String?>(null) }
-    val chooseImport = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        val id = importId; val revision = importRevision
-        val name = importName
-        importId = null; importRevision = null; importName = null
-        if (uri != null) {
-            if (id == null || revision == null) state.reportFileFailure(FileTransferFailure("auth_import_selection", "selection_lost", "Choose the authorization slot again"), if (id != null && name == null) "import:$id" else "file_selection")
-            else scope.launch {
-                state.importFile(id, revision, name) {
-                    context.contentResolver.openInputStream(uri)
-                        ?: throw FileTransferFailure("auth_import_open", "open_failed", "Cannot open selected authorization file")
-                }
-            }
-        }
+    editor?.let { target ->
+        key(target) { AuthCredentialEditor(target, state) { editor = null } }
     }
     val chooseExport = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         val id = exportId; val revision = exportRevision
@@ -83,14 +69,7 @@ internal fun rememberAuthFileActions(state: AuthProfilesState): AuthFileActions 
         }
     }
     return AuthFileActions(chooseImport = { id, revision, name ->
-        importId = id; importRevision = revision; importName = name
-        try { chooseImport.launch(arrayOf("application/json", "text/plain", "application/octet-stream")) }
-        catch (cancelled: CancellationException) { throw cancelled }
-        catch (error: Exception) {
-            importId = null; importRevision = null; importName = null
-            state.reportFileFailure(FileTransferFailure("auth_import_picker", "picker_launch_failed",
-                "Cannot open file picker", error), if (revision == "missing") "add:$id" else "import:$id")
-        }
+        editor = AuthEditorTarget(id, revision, name)
     }, chooseExport = { profile ->
         exportId = profile.id; exportRevision = profile.revision
         try { chooseExport.launch(if (profile.id == "current") "auth-current.json" else "auth-${profile.id}.json") }
@@ -100,7 +79,7 @@ internal fun rememberAuthFileActions(state: AuthProfilesState): AuthFileActions 
             state.reportFileFailure(FileTransferFailure("auth_export_picker", "picker_launch_failed",
                 "Cannot choose export destination", error), "export:${profile.id}")
         }
-    })
+    }, edit = { profile -> editor = AuthEditorTarget(profile.id, profile.revision, null, profile) })
 }
 
 private suspend fun removeEmptyAuthExport(context: android.content.Context, uri: android.net.Uri, failure: Exception) {
@@ -129,8 +108,8 @@ internal fun AuthProfileFileMenu(profile: AuthProfile, state: AuthProfilesState,
             if (profile.id != "current" && state.management?.nextProfileId != null) {
                 DropdownMenuItem(text = { Text(stringResource(R.string.auth_library_rename)) }, onClick = { open = false; edit = profile })
                 if (!active) {
-                    DropdownMenuItem(text = { Text(stringResource(R.string.auth_library_replace)) }, onClick = {
-                        open = false; files.chooseImport(profile.id, profile.revision, null)
+                    DropdownMenuItem(text = { Text(stringResource(R.string.auth_editor_title)) }, onClick = {
+                        open = false; files.edit(profile)
                     })
                     DropdownMenuItem(text = { Text(stringResource(R.string.auth_library_remove)) }, onClick = { open = false; removing = profile })
                 }
@@ -199,6 +178,7 @@ internal fun AuthManagementPanel(state: AuthProfilesState, files: AuthFileAction
             Surface(modifier = Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.large,
                 color = MaterialTheme.colorScheme.surface, contentColor = MaterialTheme.colorScheme.onSurface) {
                 Column {
+                    AuthRefreshHistoryEntry()
                     ListItem(modifier = Modifier.clickable(role = Role.Button) { showMaintenance = !showMaintenance },
                         headlineContent = { Text(stringResource(R.string.auth_manage_title), style = MaterialTheme.typography.titleSmall) },
                         trailingContent = { Icon(if (showMaintenance) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown, null) })
@@ -233,11 +213,8 @@ internal fun AuthManagementPanel(state: AuthProfilesState, files: AuthFileAction
         }
     }
     val newId = status?.nextProfileId
-    if (importing && newId != null) ProfileNameDialog(R.string.auth_library_add, "", R.string.auth_manage_choose_file,
-        { dismissImport() }) { name ->
-            dismissImport()
-            files.chooseImport(newId, "missing", name)
-        }
+    val addTarget = remember(importing) { newId?.let { AuthEditorTarget(it, "missing", "") } }
+    if (importing && addTarget != null) AuthCredentialEditor(addTarget, state, dismissImport)
     else if (importing) RemodexAlertDialog(onDismissRequest = { dismissImport() },
         title = { Text(stringResource(R.string.auth_manage_import)) },
         text = { Column {

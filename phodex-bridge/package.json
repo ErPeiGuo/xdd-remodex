@@ -14,7 +14,8 @@
   "main": "src/index.js",
   "bin": {
     "remodex": "bin/remodex.js",
-    "remodex-jsonl-diagnose": "bin/remodex-jsonl-diagnose.js"
+    "remodex-jsonl-diagnose": "bin/remodex-jsonl-diagnose.js",
+    "remodex-ai-tools": "bin/remodex-ai-tools.js"
   },
   "files": [
     "bin/",

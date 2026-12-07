@@ -52,7 +52,7 @@ for line in sys.stdin:
             auth['last_refresh'] = datetime.datetime.now(datetime.timezone.utc).isoformat()
             (home/'auth.json').write_text(json.dumps(auth))
     if method == 'account/read':
-        result = {'account': {'email': 'fixture@example.test', 'planType': 'plus'}}
+        result = {'account': {'type': 'chatgpt', 'email': 'fixture@example.test', 'planType': 'plus'}}
     if method == 'account/rateLimits/read':
         result = {'rateLimits': {'primary': {'usedPercent': 20, 'windowDurationMins': 10080}}}
     print(json.dumps({'id': request['id'], 'result': result}), flush=True)

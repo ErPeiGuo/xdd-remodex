@@ -113,7 +113,9 @@ internal fun rememberTimelineHistoryLoading(
                 var stage = "older_history_request"
                 try {
                     val beforeMessageId = latestVisibleMessages.firstOrNull()?.id
-                    if (connectionReady && canRemote) {
+                    repository.retainHistoryWindow(threadId, reading = true)
+                    val hasGap = repository.threadHistoryPaginationByThread.value[threadId]?.recentGapCursor != null
+                    if ((hidden == 0 || hasGap) && connectionReady && canRemote) {
                         loadOlderHistoryUntilVisibleProgress(
                             beforeMessageId = beforeMessageId,
                             messages = { repository.messagesByThread.value[threadId].orEmpty() },

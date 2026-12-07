@@ -1,4 +1,5 @@
 package com.remodex.mobile.ui.settings
+import androidx.lifecycle.repeatOnLifecycle
 
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
@@ -26,10 +27,13 @@ internal fun AuthSwitchProgress(state: AuthProfilesState, connected: Boolean) {
     val started = state.switchStartedNanos
     val expected = state.restartExpectedNanos
     var now by remember(started, expected) { mutableLongStateOf(System.nanoTime()) }
-    LaunchedEffect(started, expected) {
-        while (true) {
-            now = System.nanoTime()
-            delay(1000)
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(started, expected, lifecycle) {
+        lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
+            while (true) {
+                now = System.nanoTime()
+                delay(1000)
+            }
         }
     }
     val phase = state.progressPhase(connected)

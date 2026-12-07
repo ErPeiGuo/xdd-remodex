@@ -46,6 +46,7 @@ fun AppNavHost(
 ) {
     val direction = if (LocalLayoutDirection.current == LayoutDirection.Ltr) 1 else -1
     val settingsProfiles by androidx.compose.runtime.rememberUpdatedState(rememberSettingsProfiles(repository))
+    com.remodex.mobile.ui.settings.GlobalAuthRefreshAlerts(repository)
     NavHost(
         navController = navController,
         startDestination = AppRoutes.Home,
