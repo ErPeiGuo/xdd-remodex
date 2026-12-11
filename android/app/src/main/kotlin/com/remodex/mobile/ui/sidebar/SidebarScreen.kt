@@ -1,5 +1,8 @@
 package com.remodex.mobile.ui.sidebar
 import com.remodex.mobile.ui.theme.singleOwnerPageEntry
+import com.remodex.mobile.ui.shared.PressContextMenu
+import com.remodex.mobile.ui.shared.PressContextMenuState
+import com.remodex.mobile.ui.shared.observeMenuPress
 
 import com.remodex.mobile.ui.theme.RemodexAlertDialog
 import android.util.Log
@@ -568,7 +571,7 @@ fun SidebarScreen(
                         deleteLocalTarget = thread
                         deleteLocalError = null
                     }
-                    val menu = remember(pinDeviceId, thread.id) { SidebarContextMenuState() }
+                    val menu = remember(pinDeviceId, thread.id) { PressContextMenuState() }
                     Box(Modifier.observeMenuPress(menu)) {
                         val shortcut = searching || home
                         SidebarThreadRow(
@@ -585,7 +588,7 @@ fun SidebarScreen(
                             onSelect = onSelectThread,
                             onActionsRequest = menu::open,
                         )
-                        SidebarContextMenu(menu) {
+                        PressContextMenu(menu) {
                             DropdownMenuItem(
                                 text = { Text(stringResource(if (thread.id in pinnedIds) R.string.sidebar_unpin_thread else R.string.sidebar_pin_thread)) },
                                 leadingIcon = { Icon(Icons.Outlined.PushPin, null) },
@@ -1033,7 +1036,7 @@ private fun RepoHeader(
     collapsed: Boolean = false,
     onToggleCollapse: (() -> Unit)? = null,
 ) {
-    val menu = remember(group.id) { SidebarContextMenuState() }
+    val menu = remember(group.id) { PressContextMenuState() }
     val hasMenuActions =
         onNewChatInProject != null ||
             onNewWorktreeInProject != null ||
@@ -1102,7 +1105,7 @@ private fun RepoHeader(
             if (worktreeChatBusy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
         }
         if (hasMenuActions) {
-            SidebarContextMenu(menu) {
+            PressContextMenu(menu) {
                 onNewChatInProject?.let { action ->
                     DropdownMenuItem(
                         text = { Text(stringResource(R.string.sidebar_new_chat_in_project)) },

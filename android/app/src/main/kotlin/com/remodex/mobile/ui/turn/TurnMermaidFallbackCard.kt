@@ -55,8 +55,9 @@ internal fun TurnRichMarkdownBody(
     linkColor: Color = contentColor,
     fitProse: Boolean = false,
     assistantProse: Boolean = false,
+    selectable: Boolean = true,
 ) {
-    SelectionContainer(modifier) {
+    val body: @Composable () -> Unit = render@{
         val segments = TurnTimelineRichContentCache.parseMermaidMarkdown(markdown)
         if (segments == null) {
             TurnMarkdownBody(
@@ -68,7 +69,7 @@ internal fun TurnRichMarkdownBody(
                 fitProse = fitProse,
                 assistantProse = assistantProse,
             )
-            return@SelectionContainer
+            return@render
         }
 
         Column(
@@ -101,6 +102,7 @@ internal fun TurnRichMarkdownBody(
             }
         }
     }
+    if (selectable) SelectionContainer(modifier, content = body) else Box(modifier) { body() }
 }
 
 @Composable

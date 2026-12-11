@@ -1,4 +1,4 @@
-package com.remodex.mobile.ui.sidebar
+package com.remodex.mobile.ui.shared
 
 import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.rememberTransition
@@ -24,7 +24,7 @@ import androidx.compose.ui.unit.round
 import com.remodex.mobile.ui.theme.RemodexAnchoredMenu
 
 /** The native row owns click, long-click and scroll arbitration. Only observe the anchor position. */
-internal class SidebarContextMenuState {
+internal class PressContextMenuState {
     var press: IntOffset? = null
     var origin: IntOffset? = null
         private set
@@ -42,7 +42,7 @@ internal class SidebarContextMenuState {
     }
 }
 
-internal fun Modifier.observeMenuPress(menu: SidebarContextMenuState) = pointerInput(menu) {
+internal fun Modifier.observeMenuPress(menu: PressContextMenuState) = pointerInput(menu) {
     awaitEachGesture {
         menu.press = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial).position.round()
         try {
@@ -56,12 +56,12 @@ internal fun Modifier.observeMenuPress(menu: SidebarContextMenuState) = pointerI
 }
 
 @Composable
-internal fun BoxScope.SidebarContextMenu(
-    menu: SidebarContextMenuState,
+internal fun BoxScope.PressContextMenu(
+    menu: PressContextMenuState,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val visibility = menu.visibility ?: return
-    val transition = rememberTransition(visibility, label = "Sidebar context menu")
+    val transition = rememberTransition(visibility, label = "Press context menu")
     LaunchedEffect(visibility.isIdle, visibility.targetState) { menu.finish(visibility) }
     val origin = menu.origin
     val anchor = if (origin == null) Modifier.align(Alignment.Center)

@@ -265,7 +265,8 @@ fun TurnConversationPane(
     var cachedPluginSearchIndexByRoot by remember(repository) { mutableStateOf<Map<String, List<CodexPluginMetadata>>>(emptyMap()) }
     var unsupportedPluginAutocompleteRoots by remember(repository) { mutableStateOf<Set<String>>(emptySet()) }
     var availableFileMatches by remember(threadId) { mutableStateOf<List<com.remodex.mobile.core.model.CodexFuzzyFileMatch>>(emptyList()) }
-    var showForkThreadSheet by remember(threadId) { mutableStateOf(false) }
+    var showForkThreadSheet by remember(threadId, currentTrustedMacDeviceId) { mutableStateOf(false) }
+    var forkPoint by remember(threadId, currentTrustedMacDeviceId) { mutableStateOf<com.remodex.mobile.ui.agent.MessageForkPoint?>(null) }
     var showFeedbackDialog by remember(threadId) { mutableStateOf(false) }
     var showWorktreeHandoffSheet by remember(threadId) { mutableStateOf(false) }
     var forkingThread by remember(threadId) { mutableStateOf(false) }
@@ -1568,7 +1569,8 @@ fun TurnConversationPane(
                         }
                         }
                     },
-                    onForkThread = {
+                    onForkThread = { point ->
+                        forkPoint = point
                         showForkThreadSheet = true
                         lastError = null
                     },
@@ -2104,6 +2106,7 @@ fun TurnConversationPane(
                         when {
                             item.payload.semanticValue.equals("fork", ignoreCase = true) -> {
                                 draft = replaced.text.removeSuffix("/fork ").trimEnd()
+                                forkPoint = null
                                 showForkThreadSheet = true
                                 lastError = null
                             }
@@ -2266,23 +2269,32 @@ fun TurnConversationPane(
     }
     com.remodex.mobile.ui.turn.ForkThreadActionSheet(
         visible = showForkThreadSheet,
+        replyPreview = forkPoint?.preview,
+        canConfirm = ready && !isThreadRunning,
         projectPath = activeThread?.cwd,
         inProgress = forkingThread,
         onDismiss = {
             if (!forkingThread) showForkThreadSheet = false
         },
         onConfirm = {
-            scope.launch {
+            if (!forkingThread && ready && !isThreadRunning) {
+                val boundary = forkPoint?.turnId
                 forkingThread = true
-                runCatching {
-                    val forked = repository.forkThread(threadId, targetProjectPath = activeThread?.cwd)
-                    repository.setActiveThreadId(forked.id)
-                    showForkThreadSheet = false
-                    lastError = null
-                }.onFailure { e ->
-                    lastError = com.remodex.mobile.ui.turn.formatTurnSendError(e, context)
+                scope.launch {
+                    try {
+                        val forked = repository.forkThread(threadId, targetProjectPath = activeThread?.cwd, lastTurnId = boundary)
+                        repository.setActiveThreadId(forked.id)
+                        showForkThreadSheet = false
+                        lastError = null
+                    } catch (cancel: kotlinx.coroutines.CancellationException) {
+                        throw cancel
+                    } catch (failure: Exception) {
+                        showForkThreadSheet = false
+                        lastError = formatTurnSendError(failure, context)
+                    } finally {
+                        forkingThread = false
+                    }
                 }
-                forkingThread = false
             }
         },
     )

@@ -893,7 +893,8 @@ class CodexService(
     override suspend fun forkThread(
         sourceThreadId: String,
         targetProjectPath: String?,
-    ): CodexThread = forkThreadForRepository(sourceThreadId, targetProjectPath)
+        lastTurnId: String?,
+    ): CodexThread = forkThreadForRepository(sourceThreadId, targetProjectPath, lastTurnId)
 
     override suspend fun enqueueTurnDraft(
         threadId: String,

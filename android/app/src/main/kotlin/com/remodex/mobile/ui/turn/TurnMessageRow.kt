@@ -256,6 +256,8 @@ fun TurnMessageRow(
                                         linkColor = markdownLinkColor,
                                         fitProse = fitProse,
                                         assistantProse = isAssistantChat,
+                                        // The chat menu owns long press. Text selection lives in its own sheet.
+                                        selectable = !isAssistantChat && !fitProse,
                                     )
                                 }
                             } else {

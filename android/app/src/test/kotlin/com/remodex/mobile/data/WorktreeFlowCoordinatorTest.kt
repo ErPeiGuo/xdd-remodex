@@ -409,7 +409,7 @@ private class WorktreeRecordingRepository(
         onStartThread?.invoke(cwd) ?: error("startThread not stubbed")
     override suspend fun moveThreadToProjectPath(threadId: String, projectPath: String): CodexThread =
         onMoveThread?.invoke(threadId, projectPath) ?: error("moveThread not stubbed")
-    override suspend fun forkThread(sourceThreadId: String, targetProjectPath: String?): CodexThread =
+    override suspend fun forkThread(sourceThreadId: String, targetProjectPath: String?, lastTurnId: String?): CodexThread =
         onForkThread?.invoke(sourceThreadId, targetProjectPath) ?: error("forkThread not stubbed")
     override fun currentAuthoritativeProjectPathFor(threadId: String): String? = null
     override fun associatedManagedWorktreePathFor(threadId: String): String? = null

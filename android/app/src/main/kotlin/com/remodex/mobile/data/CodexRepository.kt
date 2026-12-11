@@ -360,10 +360,12 @@ interface CodexRepository {
     /**
      * Forks an existing thread via `thread/fork` and opens the fork as active.
      * [targetProjectPath] lets callers preserve/project-bind local cwd metadata.
+     * [lastTurnId] includes the specified completed turn and omits later turns.
      */
     suspend fun forkThread(
         sourceThreadId: String,
         targetProjectPath: String? = null,
+        lastTurnId: String? = null,
     ): CodexThread = throw UnsupportedOperationException("thread/fork is not implemented by this repository")
 
     /** In-flight rebind: preferred cwd, or null if none (parity [currentAuthoritativeProjectPath]). */

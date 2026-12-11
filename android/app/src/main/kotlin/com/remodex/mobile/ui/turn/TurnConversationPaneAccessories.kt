@@ -343,6 +343,8 @@ internal fun WorktreeHandoffActionSheet(
 @OptIn(ExperimentalMaterial3Api::class)
 internal fun ForkThreadActionSheet(
     visible: Boolean,
+    replyPreview: String?,
+    canConfirm: Boolean,
     projectPath: String?,
     inProgress: Boolean,
     onDismiss: () -> Unit,
@@ -363,10 +365,18 @@ internal fun ForkThreadActionSheet(
                 style = MaterialTheme.typography.titleMedium,
             )
             Text(
-                text = stringResource(R.string.turn_fork_sheet_message),
+                text = stringResource(if (replyPreview == null) R.string.turn_fork_sheet_message else R.string.turn_fork_through_reply),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            if (replyPreview != null) {
+                Text(
+                    text = replyPreview,
+                    maxLines = 3,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
             projectPath
                 ?.trim()
                 ?.takeIf { it.isNotEmpty() }
@@ -390,7 +400,7 @@ internal fun ForkThreadActionSheet(
                 }
                 TextButton(
                     onClick = onConfirm,
-                    enabled = !inProgress,
+                    enabled = canConfirm && !inProgress,
                 ) {
                     if (inProgress) {
                         CircularProgressIndicator(
