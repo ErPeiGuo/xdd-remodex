@@ -1,3 +1,12 @@
 <resources>
     <string name="thread_unarchive">移出归档</string>
+    <string name="thread_archive">归档</string>
+    <string name="thread_archive_title">归档会话？</string>
+    <string name="thread_archive_message">可在「已归档会话」中恢复。</string>
+    <string name="thread_delete_permanently">永久删除</string>
+    <string name="thread_delete_title">永久删除会话？</string>
+    <string name="thread_delete_message">将从已配对的电脑和这台手机上删除此会话，删除后无法恢复。</string>
+    <string name="thread_deleting">正在删除…</string>
+    <string name="thread_action_running">请等待当前任务结束。</string>
+    <string name="thread_action_failed">未能确认操作结果，请刷新会话列表后核对。</string>
 </resources>

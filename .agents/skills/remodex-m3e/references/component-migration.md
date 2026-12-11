@@ -705,3 +705,8 @@ fix171 将内存行的已用量和系统可用总量固定为 GiB，保留一位
 - 入口／选择 → `ConversationHeader` 在 AGY 会话标题前复用侧栏同款 `Icons.Outlined.AutoAwesome`（✦）紧凑标识（不写死 Gemini，兼容 Claude）；`MainShell` 审批弹窗顶部补充 `Codex / Antigravity · 会话标题` 归属行；`SessionEnvironmentSections` 对 AGY 会话隐藏 Codex Cloud 入口并开放访问权限切换（`On-Request` / `Full Access`）；`ComposerModelSheet` 在新建草稿双来源时以原生 `FilterChip` 切换 `Codex / Antigravity`，并按官方 ACP `configOptions` 将 AGY 20 个平铺项合并为基座模型行 + 复用底部 `ComposerEffortSlider`（`Low / Medium / High / Extra`）。
 - 构建／依赖 → 未调整 Android 工具链、JDK、依赖或资源限制。fix192／209，Release 单测含新增 `antigravityModelsGroupThinkingLevelsLikeOfficialPicker` 与桥接 `full-access` 权限测试，发布 lint 与压缩签名打包通过；未重跑完整 lint。
 - 待验收 → 实体手机更新后的浅深色／大字体模型弹层切换、顶栏标识、AGY 权限切换与审批弹窗归属待设备验收。
+
+### Android 单会话归档与永久删除
+
+- 侧栏会话长按菜单复用 DropdownMenuItem，已归档会话页在恢复按钮旁使用独立的 IconButton。永久删除使用主题错误色和 DeleteForever 图标，本机移除保留独立入口。两处共用 RemodexAlertDialog 和 DialogConfirmButton，展示目标标题、影响范围与不可恢复提示。
+- fix217 / 234，未修改依赖或工具链。Release 单测 1,203 项通过，lintVitalRelease 通过。小米真机覆盖安装本地签名 Release（含 #1），在配对主机上创建两条临时会话，验证长按归档、移出归档、取消删除、普通与已归档会话永久删除。刷新列表后两条会话均未再出现，主机索引及会话文件已移除。未验收完整 lint、浅深色切换、大字体、TalkBack、滚动与流式更新。

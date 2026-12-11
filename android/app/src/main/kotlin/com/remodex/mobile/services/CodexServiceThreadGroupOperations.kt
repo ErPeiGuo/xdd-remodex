@@ -80,7 +80,7 @@ internal suspend fun CodexService.changeThreadArchive(threadId: String, archived
     }
 }
 
-private suspend fun CodexService.setThreadArchivedLocally(
+internal suspend fun CodexService.setThreadArchivedLocally(
     threadId: String,
     isArchived: Boolean,
 ) {

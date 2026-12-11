@@ -3,6 +3,8 @@ package com.remodex.mobile.ui.archived
 import androidx.compose.foundation.layout.Row
 import androidx.compose.ui.Alignment
 import androidx.compose.material3.Icon
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.DeleteForever
 import androidx.compose.material3.IconButton
 import androidx.compose.ui.res.painterResource
 import com.composables.icons.lucide.R as LucideR
@@ -32,6 +34,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.remodex.mobile.R
 import com.remodex.mobile.core.model.CodexThreadSyncState
 import com.remodex.mobile.data.CodexRepository
+import com.remodex.mobile.data.ThreadHostAction
+import com.remodex.mobile.ui.sidebar.PendingThreadAction
+import com.remodex.mobile.ui.sidebar.ThreadActionDialog
 import com.remodex.mobile.ui.sidebar.SidebarSearchField
 import com.remodex.mobile.ui.sidebar.SidebarThreadRow
 import com.remodex.mobile.ui.theme.RemodexPageHeader
@@ -49,6 +54,9 @@ fun ArchivedChatsScreen(
     val activeId by repository.activeThreadId.collectAsStateWithLifecycle()
     val runningTurnByThread by repository.runningTurnIdByThread.collectAsStateWithLifecycle()
     val protectedRunningFallback by repository.protectedRunningFallbackThreadIds.collectAsStateWithLifecycle()
+    val deviceId by repository.currentTrustedMacDeviceId.collectAsStateWithLifecycle()
+    val ready by repository.isSessionReady.collectAsStateWithLifecycle()
+    var pendingDelete by remember(deviceId, ready) { mutableStateOf<PendingThreadAction?>(null) }
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -72,6 +80,12 @@ fun ArchivedChatsScreen(
             }
         }
 
+    pendingDelete?.let { pending ->
+        val id = pending.thread.id
+        ThreadActionDialog(repository, pending, deviceId, id in runningTurnByThread || id in protectedRunningFallback) {
+            pendingDelete = null
+        }
+    }
     Scaffold(
         modifier = modifier,
         containerColor = MaterialTheme.colorScheme.conversationColors().reading,
@@ -108,14 +122,13 @@ fun ArchivedChatsScreen(
                         items = filtered,
                         key = { it.id },
                     ) { thread ->
+                        val running = thread.id in runningTurnByThread || thread.id in protectedRunningFallback
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             SidebarThreadRow(
                                 thread = thread,
                                 modifier = Modifier.weight(1f),
                                 selected = thread.id == activeId,
-                                isRunning =
-                                    runningTurnByThread.containsKey(thread.id) ||
-                                        protectedRunningFallback.contains(thread.id),
+                                isRunning = running,
                                 onSelect = {
                                     scope.launch { repository.setActiveThreadId(thread.id) }
                                 },
@@ -135,6 +148,17 @@ fun ArchivedChatsScreen(
                                     } finally { busy = null }
                                 }
                             }) { Icon(painterResource(LucideR.drawable.lucide_ic_archive_restore), stringResource(R.string.thread_unarchive)) }
+                            if (thread.isCodexThread) {
+                                IconButton(
+                                    enabled = ready && deviceId != null && busy == null && !running,
+                                    onClick = { pendingDelete = PendingThreadAction(thread, ThreadHostAction.Delete) },
+                                    colors = androidx.compose.material3.IconButtonDefaults.iconButtonColors(
+                                        contentColor = MaterialTheme.colorScheme.error,
+                                    ),
+                                ) {
+                                    Icon(Icons.Outlined.DeleteForever, stringResource(R.string.thread_delete_permanently))
+                                }
+                            }
                         }
                     }
                 }

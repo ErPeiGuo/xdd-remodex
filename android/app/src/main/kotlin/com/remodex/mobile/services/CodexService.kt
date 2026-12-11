@@ -41,6 +41,7 @@ import com.remodex.mobile.core.notification.RemodexLocalNotificationPresenter
 import com.remodex.mobile.core.transport.ConnectionState
 import com.remodex.mobile.core.transport.SecureControlMultiplexer
 import com.remodex.mobile.data.CodexRepository
+import com.remodex.mobile.data.ThreadHostAction
 import com.remodex.mobile.data.CommandExecutionDetailsStore
 import com.remodex.mobile.data.IncomingEventRouter
 import com.remodex.mobile.data.MessageTimelineStore
@@ -824,6 +825,9 @@ class CodexService(
     ) = renameThreadForRepository(threadId, name)
 
     override suspend fun deleteThreadLocally(threadId: String) = deleteThreadLocallyForRepository(threadId)
+
+    override suspend fun performThreadAction(threadId: String, deviceId: String, action: ThreadHostAction) =
+        performThreadActionOnHost(threadId, deviceId, action)
 
     override suspend fun unarchiveThread(threadId: String) = changeThreadArchive(threadId, false)
 
