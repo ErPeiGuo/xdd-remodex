@@ -37,6 +37,9 @@ data class CodexThread(
     val waitingOnUserInput: Boolean = false,
     val runtimeSettings: Map<String, JSONValue>? = null,
 ) {
+    val isCodexThread: Boolean
+        get() = !id.startsWith("opencode:") && !id.startsWith("antigravity:")
+
     companion object {
         /** User-visible fallback when there is no name, title, or preview (parity [CodexThread.swift] `defaultDisplayTitle`). */
         const val DEFAULT_DISPLAY_TITLE = "New Thread"

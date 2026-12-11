@@ -1,3 +1,12 @@
 <resources>
     <string name="thread_unarchive">Unarchive</string>
+    <string name="thread_archive">Archive</string>
+    <string name="thread_archive_title">Archive conversation?</string>
+    <string name="thread_archive_message">You can restore this conversation from Archived chats.</string>
+    <string name="thread_delete_permanently">Delete permanently</string>
+    <string name="thread_delete_title">Delete conversation permanently?</string>
+    <string name="thread_delete_message">This deletes the conversation from the paired computer and this phone. This cannot be undone.</string>
+    <string name="thread_deleting">Deleting…</string>
+    <string name="thread_action_running">Wait until the current turn finishes.</string>
+    <string name="thread_action_failed">Could not confirm the operation. Refresh the conversation list and check again.</string>
 </resources>

@@ -38,6 +38,11 @@ data class ComposerPrediction(val sourceTurnId: String, val text: String, val co
 private val emptyFollowUps = kotlinx.coroutines.flow.MutableStateFlow<Map<String, List<ThreadFollowUp>>>(emptyMap())
 private val emptyPredictions = kotlinx.coroutines.flow.MutableStateFlow<Map<String, ComposerPrediction>>(emptyMap())
 
+enum class ThreadHostAction(val method: String) {
+    Archive("thread/archive"),
+    Delete("thread/delete"),
+}
+
 interface CodexRepository {
     /** Deliberate local sleep, not logout or interruption of a remote turn. */
     suspend fun sleepInBackground() = disconnect()
@@ -289,6 +294,9 @@ interface CodexRepository {
     /** Removes a chat from Android's local list without mutating the paired desktop runtime. */
     suspend fun deleteThreadLocally(threadId: String): Unit =
         throw UnsupportedOperationException("deleteThreadLocally is not implemented by this repository")
+
+    suspend fun performThreadAction(threadId: String, deviceId: String, action: ThreadHostAction): Unit =
+        throw UnsupportedOperationException(action.method)
 
     suspend fun unarchiveThread(threadId: String): Unit = throw UnsupportedOperationException("thread/unarchive")
 

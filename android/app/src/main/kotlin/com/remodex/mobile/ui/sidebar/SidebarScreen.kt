@@ -33,6 +33,8 @@ import androidx.compose.material.icons.outlined.AccountTree
 import androidx.compose.material.icons.outlined.Archive
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.DeleteForever
+import androidx.compose.material.icons.outlined.RemoveCircleOutline
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.History
@@ -78,6 +80,7 @@ import com.remodex.mobile.core.model.TurnGitSyncAlertAction
 import com.remodex.mobile.core.model.TurnGitSyncAlertButtonRole
 import com.remodex.mobile.core.transport.ConnectionState
 import com.remodex.mobile.data.CodexRepository
+import com.remodex.mobile.data.ThreadHostAction
 import com.remodex.mobile.data.GitBranchDisplayMapper
 import com.remodex.mobile.data.WorktreeFlowCoordinator
 import com.remodex.mobile.data.WorktreeNewChatDefaults
@@ -191,6 +194,7 @@ fun SidebarScreen(
     var renameTarget by remember { mutableStateOf<CodexThread?>(null) }
     var renameBusy by remember { mutableStateOf(false) }
     var renameError by remember { mutableStateOf<String?>(null) }
+    var hostAction by remember(pinDeviceId, ready) { mutableStateOf<PendingThreadAction?>(null) }
     var deleteLocalTarget by remember { mutableStateOf<CodexThread?>(null) }
     var deleteLocalBusy by remember { mutableStateOf(false) }
     var deleteLocalError by remember { mutableStateOf<String?>(null) }
@@ -593,11 +597,32 @@ fun SidebarScreen(
                                 leadingIcon = { Icon(Icons.Outlined.Edit, null) },
                                 onClick = { menu.close(); onRenameThread() },
                             )
+                            val canChange = ready && pinDeviceId != null && !isRunning
+                            if (thread.isCodexThread) {
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.thread_archive)) },
+                                    leadingIcon = { Icon(Icons.Outlined.Archive, null) },
+                                    enabled = canChange,
+                                    onClick = { menu.close(); hostAction = PendingThreadAction(thread, ThreadHostAction.Archive) },
+                                )
+                            }
                             DropdownMenuItem(
-                                text = { Text(stringResource(R.string.sidebar_thread_delete_local), color = MaterialTheme.colorScheme.error) },
-                                leadingIcon = { Icon(Icons.Outlined.Delete, null, tint = MaterialTheme.colorScheme.error) },
+                                text = { Text(stringResource(R.string.sidebar_thread_delete_local)) },
+                                leadingIcon = { Icon(Icons.Outlined.RemoveCircleOutline, null) },
                                 onClick = { menu.close(); onDeleteThread() },
                             )
+                            if (thread.isCodexThread) {
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.thread_delete_permanently)) },
+                                    leadingIcon = { Icon(Icons.Outlined.DeleteForever, null) },
+                                    colors = androidx.compose.material3.MenuDefaults.itemColors(
+                                        textColor = MaterialTheme.colorScheme.error,
+                                        leadingIconColor = MaterialTheme.colorScheme.error,
+                                    ),
+                                    enabled = canChange,
+                                    onClick = { menu.close(); hostAction = PendingThreadAction(thread, ThreadHostAction.Delete) },
+                                )
+                            }
                         }
                     }
                 }
@@ -678,6 +703,9 @@ fun SidebarScreen(
                 }
             },
         )
+        hostAction?.let { pending ->
+            ThreadActionDialog(repository, pending, pinDeviceId, pending.thread.id in workingIds) { hostAction = null }
+        }
         deleteLocalTarget?.let { target ->
             RemodexAlertDialog(
                 onDismissRequest = {
