@@ -90,12 +90,9 @@ private suspend fun CodexService.setThreadArchivedLocally(
         hydratedThreadIds.remove(threadId)
         loadingHistory.remove(threadId)
         messageTimelineStore.removeThreadMessages(threadId)
-        persistedThreadRenameById.remove(threadId)
-        sessionPersistence.removeThreadRename(threadId)
         associatedManagedWorktreePathByThreadId.remove(threadId)
         sessionPersistence.removeAssociatedManagedWorktreePath(threadId)
         resolvedMacScopedPersistenceDeviceId()?.let { device ->
-            macScopedSessionStore.saveThreadRenames(device, persistedThreadRenameById.toMap())
             macScopedSessionStore.saveAssociatedManagedWorktreePaths(device, associatedManagedWorktreePathByThreadId.toMap())
         }
     }

@@ -21,6 +21,7 @@ internal suspend fun CodexService.refreshThreadsInternal(
     if (!sessionReady || expectedGeneration != connectionGeneration) return@withLock
     val connection = webSocket
     val device = resolvedMacScopedPersistenceDeviceId()
+    val beforeFetch = _threads.value
     val sidebarRequest = codexSidebar.begin(device)
     var deletionScope: String? = null
     var sidebarSnapshot: com.remodex.mobile.core.model.CodexSidebarState? = null
@@ -108,7 +109,7 @@ internal suspend fun CodexService.refreshThreadsInternal(
                 fetched = serverThreads,
                 previous = _threads.value,
                 preserveLocalThreadIds = (preserveLocalThreadIds + observedMissing).filterNot { it == deletedOnHost }.toSet(),
-                persistedRename = { tid -> persistedThreadRename(tid) },
+                beforeFetch = beforeFetch,
             )
         publishThreads(merged)
         catalogVerifier.checkMissing(this, observedMissing)
@@ -142,21 +143,27 @@ internal fun mergeFetchedThreadsPreservingLocalRows(
     fetched: List<CodexThread>,
     previous: List<CodexThread>,
     preserveLocalThreadIds: Set<String>,
-    persistedRename: (String) -> String?,
+    beforeFetch: List<CodexThread> = previous,
 ): List<CodexThread> {
-    val merged =
-        mergeThreadListWithPersistedRenames(
-            fetched = fetched,
-            previous = previous,
-            persistedRename = persistedRename,
-        )
-    val mergedIds = merged.mapTo(mutableSetOf()) { it.id }
     val previousById = previous.associateBy { it.id }
+    val initialById = if (beforeFetch === previous) previousById else beforeFetch.associateBy { it.id }
+    val merged = fetched.map { incoming ->
+        val current = previousById[incoming.id] ?: return@map incoming
+        val initial = initialById[incoming.id]
+        val row = incoming.withMissingDisplayFieldsFrom(current)
+        // A rename or detail refresh can arrive while the paged list is in flight.
+        // Protect only that change, never pin a title across later refreshes.
+        if (initial?.name != current.name || initial?.title != current.title) {
+            row.copy(name = current.name, title = current.title)
+        } else {
+            row
+        }
+    }
+    val mergedIds = merged.mapTo(mutableSetOf()) { it.id }
     val preserved =
         preserveLocalThreadIds.mapNotNull { id ->
             previousById[id]
                 ?.takeIf { it.syncState == CodexThreadSyncState.live && it.id !in mergedIds }
-                ?.let { thread -> thread.withPersistedThreadRename(persistedRename(thread.id)) }
         }
     if (preserved.isEmpty()) return merged
     return sortThreadsForBridge(merged + preserved)

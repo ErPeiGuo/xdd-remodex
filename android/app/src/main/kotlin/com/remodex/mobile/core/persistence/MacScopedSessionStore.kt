@@ -55,18 +55,6 @@ class MacScopedSessionStore(
         markLegacyMigrated()
     }
 
-    fun loadThreadRenames(macDeviceId: String?): Map<String, String> =
-        decodeStringMap(readScopedStringSet(KEY_THREAD_RENAMES, macDeviceId))
-            ?: if (shouldLoadLegacyFallback(macDeviceId)) sessionPersistence.loadThreadRenames() else emptyMap()
-
-    fun saveThreadRenames(
-        macDeviceId: String?,
-        renames: Map<String, String>,
-    ) {
-        writeScopedStringSet(KEY_THREAD_RENAMES, macDeviceId, encodeStringMap(renames))
-        markLegacyMigrated()
-    }
-
     fun loadAssociatedManagedWorktreePaths(macDeviceId: String?): Map<String, String> =
         decodeStringMap(readScopedStringSet(KEY_ASSOCIATED_WORKTREES, macDeviceId))
             ?: if (shouldLoadLegacyFallback(macDeviceId)) {

@@ -158,36 +158,6 @@ class SessionPersistence(
             .apply()
     }
 
-    fun loadThreadRenames(): Map<String, String> =
-        prefs.getStringSet(KEY_THREAD_RENAMES, emptySet()).orEmpty()
-            .mapNotNull(::decodeThreadRenameEntry)
-            .toMap()
-
-    fun saveThreadRename(
-        threadId: String,
-        name: String,
-    ) {
-        val tid = threadId.trim()
-        val trimmedName = name.trim()
-        if (tid.isEmpty() || trimmedName.isEmpty()) return
-        val existing = loadThreadRenames().toMutableMap()
-        existing[tid] = trimmedName
-        prefs.edit()
-            .putStringSet(KEY_THREAD_RENAMES, existing.map(::encodeThreadRenameEntry).toSet())
-            .apply()
-    }
-
-    fun removeThreadRename(threadId: String) {
-        val tid = threadId.trim()
-        if (tid.isEmpty()) return
-        val existing = loadThreadRenames().toMutableMap()
-        if (existing.remove(tid) != null) {
-            prefs.edit()
-                .putStringSet(KEY_THREAD_RENAMES, existing.map(::encodeThreadRenameEntry).toSet())
-                .apply()
-        }
-    }
-
     fun loadLocallyDeletedThreadIds(): Set<String> =
         prefs.getStringSet(KEY_LOCALLY_DELETED_THREAD_IDS, emptySet()).orEmpty()
             .map { it.trim() }
@@ -265,7 +235,6 @@ class SessionPersistence(
         const val KEY_RUNTIME_ACCESS_MODE = "codex.runtime.selectedAccessMode"
         const val KEY_RUNTIME_SERVICE_TIER = "codex.runtime.selectedServiceTier"
         const val KEY_ASSOCIATED_MANAGED_WORKTREES = "codex.thread.associatedManagedWorktrees"
-        const val KEY_THREAD_RENAMES = "codex.thread.renamedThreadNames"
         const val KEY_CACHED_THREADS = "codex.thread.cachedThreadSnapshot.v1"
         const val KEY_LOCALLY_DELETED_THREAD_IDS = "codex.locallyDeletedThreadIDs"
         const val KEY_LOCALLY_ARCHIVED_THREAD_IDS = "codex.locallyArchivedThreadIDs"
@@ -283,18 +252,6 @@ class SessionPersistence(
         val path = runCatching { urlDecode(parts[1]) }.getOrNull()?.trim().orEmpty()
         if (threadId.isEmpty() || path.isEmpty()) return null
         return threadId to path
-    }
-
-    private fun encodeThreadRenameEntry(entry: Map.Entry<String, String>): String =
-        urlEncode(entry.key) + MANAGED_WORKTREE_ENTRY_SEPARATOR + urlEncode(entry.value)
-
-    private fun decodeThreadRenameEntry(raw: String): Pair<String, String>? {
-        val parts = raw.split(MANAGED_WORKTREE_ENTRY_SEPARATOR, limit = 2)
-        if (parts.size != 2) return null
-        val threadId = runCatching { urlDecode(parts[0]) }.getOrNull()?.trim().orEmpty()
-        val name = runCatching { urlDecode(parts[1]) }.getOrNull()?.trim().orEmpty()
-        if (threadId.isEmpty() || name.isEmpty()) return null
-        return threadId to name
     }
 
     private fun encodeCachedThreadEntry(

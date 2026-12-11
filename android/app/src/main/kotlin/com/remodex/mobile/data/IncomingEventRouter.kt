@@ -77,8 +77,6 @@ internal class IncomingEventRouter(
     private val resolveAmbiguousUsageThreadId: () -> String? = { null },
     /** [thread/started] and similar: server may send stale `cwd` during same-thread rebind. */
     private val remapThreadFromServer: (CodexThread) -> CodexThread = { it },
-    /** Local user rename wins over server-pushed rename/title fallback. */
-    private val persistedThreadRename: (String) -> String? = { null },
     /**
      * Local notification hook when a turn completes or fails in the background (iOS `notifyRunCompletionIfNeeded`).
      */
@@ -468,25 +466,8 @@ internal class IncomingEventRouter(
         val name =
             firstString(params, renameKeys)
                 ?: event?.let { firstString(it, renameKeys) }
-        val localRename = CodexThread.normalizeIdentifier(persistedThreadRename(threadId))
         val list = threads.value
         val idx = list.indexOfFirst { it.id == threadId }
-        if (localRename != null) {
-            val next =
-                if (idx >= 0) {
-                    list.mapIndexed { i, t ->
-                        if (i == idx) {
-                            t.copy(title = localRename, name = localRename)
-                        } else {
-                            t
-                        }
-                    }
-                } else {
-                    list + CodexThread(id = threadId, title = localRename, name = localRename)
-                }
-            threads.value = sortThreadsForSidebar(next)
-            return
-        }
         val normalized = CodexThread.normalizeIdentifier(name)
         if (normalized == null) {
             if (hasExplicitRenameField && idx >= 0) {

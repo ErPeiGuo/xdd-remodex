@@ -537,11 +537,10 @@ class IncomingEventRouterServerRequestTest {
     }
 
     @Test
-    fun dispatchNotification_threadNameUpdated_doesNotOverwritePersistedLocalRename() {
+    fun dispatchNotification_threadNameUpdated_replacesCachedPhoneRename() {
         val threads = MutableStateFlow(listOf(CodexThread(id = "thread-1", title = "Phone Rename", name = "Phone Rename")))
         newRouter(
             threads = threads,
-            persistedThreadRename = { tid -> if (tid == "thread-1") "Phone Rename" else null },
         ).dispatchNotification(
             method = "thread/name/updated",
             params =
@@ -553,7 +552,7 @@ class IncomingEventRouterServerRequestTest {
                 ),
         )
 
-        assertEquals("Phone Rename", threads.value.single().displayTitle)
+        assertEquals("Server Rename", threads.value.single().displayTitle)
     }
 
     @Test
@@ -604,7 +603,6 @@ class IncomingEventRouterServerRequestTest {
         onRateLimitsUpdated: (Map<String, JSONValue>?) -> Unit = { _ -> },
         onThreadContextUsageLive: (String, ContextWindowUsage) -> Unit = { _, _ -> },
         resolveAmbiguousUsageThreadId: () -> String? = { null },
-        persistedThreadRename: (String) -> String? = { null },
     ): IncomingEventRouter =
         IncomingEventRouter(
             scope = CoroutineScope(UnconfinedTestDispatcher()),
@@ -622,6 +620,5 @@ class IncomingEventRouterServerRequestTest {
             onRateLimitsUpdated = onRateLimitsUpdated,
             onThreadContextUsageLive = onThreadContextUsageLive,
             resolveAmbiguousUsageThreadId = resolveAmbiguousUsageThreadId,
-            persistedThreadRename = persistedThreadRename,
         )
 }

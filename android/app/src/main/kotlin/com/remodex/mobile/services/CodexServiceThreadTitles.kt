@@ -6,40 +6,10 @@ import com.remodex.mobile.core.model.CodexMessageKind
 import com.remodex.mobile.core.model.CodexMessageRole
 import com.remodex.mobile.core.model.CodexThread
 import com.remodex.mobile.core.model.JSONValue
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-
-internal fun CodexService.persistedThreadRename(threadId: String?): String? {
-    val tid = normalizedThreadTitleId(threadId) ?: return null
-    return persistedThreadRenameById[tid]?.trim()?.takeIf { it.isNotEmpty() }
-}
-
-internal fun CodexService.applyPersistedThreadRename(thread: CodexThread): CodexThread =
-    thread.withPersistedThreadRename(persistedThreadRename(thread.id))
-
-internal fun CodexThread.withPersistedThreadRename(rename: String?): CodexThread {
-    val trimmed = rename?.trim()?.takeIf { it.isNotEmpty() } ?: return this
-    return copy(title = trimmed, name = trimmed)
-}
-
-internal fun mergeThreadListWithPersistedRenames(
-    fetched: List<CodexThread>,
-    previous: List<CodexThread>,
-    persistedRename: (String) -> String?,
-): List<CodexThread> {
-    val previousById = previous.associateBy { it.id }
-    return fetched.map { incoming ->
-        val existing = previousById[incoming.id]
-        val merged =
-            if (existing == null) {
-                incoming
-            } else {
-                incoming.withMissingDisplayFieldsFrom(existing)
-            }
-        merged.withPersistedThreadRename(persistedRename(incoming.id))
-    }
-}
 
 internal suspend fun CodexService.renameThreadInternal(
     threadId: String,
@@ -49,7 +19,11 @@ internal suspend fun CodexService.renameThreadInternal(
     val trimmedName = name.trim()
     if (trimmedName.isEmpty()) throw CodexServiceError.InvalidInput("Thread name is empty")
 
-    persistThreadRename(tid, trimmedName)
+    // The cached thread row is enough for offline display. A second, permanent
+    // local override would mask every subsequent rename from another client.
+    val generation = connectionGeneration
+    sendThreadNameSetRpc(tid, trimmedName)
+    if (generation != connectionGeneration) return
     publishThreads(
         upsertThreadTitle(
             list = _threads.value,
@@ -59,8 +33,7 @@ internal suspend fun CodexService.renameThreadInternal(
         ),
     )
 
-    sendThreadNameSetRpc(tid, trimmedName)
-    scope.launch { runCatching { refreshThreadsInternal() } }
+    scope.launch { runCatching { refreshThreadsInternal(expectedGeneration = generation) } }
 }
 
 internal suspend fun CodexService.renameThreadForRepository(
@@ -79,16 +52,17 @@ internal fun CodexService.scheduleAutomaticThreadTitleGenerationIfNeeded(
     val normalizedSeed = seed?.trim()?.takeIf { it.isNotEmpty() } ?: return
     val fallbackTitle = fallbackThreadTitle(normalizedSeed)
     val allowedTitles = setOf(CodexThread.DEFAULT_DISPLAY_TITLE, "New Thread", fallbackTitle)
-    applyAutomaticThreadTitle(tid, fallbackTitle, allowedTitles)
-
+    val generation = connectionGeneration
     scope.launch {
+        if (generation != connectionGeneration || !applyAutomaticThreadTitle(tid, fallbackTitle, allowedTitles)) return@launch
+        if (generation != connectionGeneration) return@launch
         val generatedTitle =
             generatedThreadTitleOrNull(
                 seed = normalizedSeed,
                 threadId = tid,
                 attachmentCount = attachments.size,
             ) ?: return@launch
-        applyAutomaticThreadTitle(tid, generatedTitle, allowedTitles)
+        if (generation == connectionGeneration) applyAutomaticThreadTitle(tid, generatedTitle, allowedTitles)
     }
 }
 
@@ -104,7 +78,6 @@ internal fun CodexService.automaticThreadTitleSeedIfNeeded(
         hasAttachments = attachments.isNotEmpty(),
         thread = thread,
         hasExistingUserChatMessage = hasExistingUserChatMessage(tid),
-        persistedName = persistedThreadRename(tid),
     )
 }
 
@@ -113,9 +86,8 @@ internal fun automaticThreadTitleSeedCandidate(
     hasAttachments: Boolean,
     thread: CodexThread,
     hasExistingUserChatMessage: Boolean,
-    persistedName: String?,
 ): String? {
-    if (!persistedName.isNullOrBlank()) return null
+    if (!thread.name.isNullOrBlank() && !CodexThread.isGenericPlaceholderTitle(thread.name)) return null
     val generic =
         CodexThread.isGenericPlaceholderTitle(thread.title) ||
             CodexThread.isGenericPlaceholderTitle(thread.displayTitle)
@@ -145,18 +117,17 @@ internal fun applyAutomaticThreadTitleSnapshot(
     threadId: String,
     title: String,
     allowedCurrentTitles: Set<String>,
-    persistedName: String?,
 ): ThreadTitleApplyResult {
-    val tid = normalizedThreadTitleId(threadId) ?: return ThreadTitleApplyResult(list, false, null)
+    val tid = normalizedThreadTitleId(threadId) ?: return ThreadTitleApplyResult(list, false)
     val trimmedTitle = title.trim()
-    if (trimmedTitle.isEmpty()) return ThreadTitleApplyResult(list, false, null)
+    if (trimmedTitle.isEmpty()) return ThreadTitleApplyResult(list, false)
     val idx = list.indexOfFirst { it.id == tid }
-    if (idx < 0) return ThreadTitleApplyResult(list, false, null)
+    if (idx < 0) return ThreadTitleApplyResult(list, false)
 
     val thread = list[idx]
     val normalizedAllowed = allowedCurrentTitles.map(::normalizedAutomaticTitleComparisonValue).toSet()
     val currentCandidates =
-        listOf(persistedName, thread.name, thread.title, thread.displayTitle)
+        listOf(thread.name, thread.title, thread.displayTitle)
             .mapNotNull { it?.trim()?.takeIf { value -> value.isNotEmpty() } }
             .map(::normalizedAutomaticTitleComparisonValue)
             .filter { it.isNotEmpty() }
@@ -171,22 +142,21 @@ internal fun applyAutomaticThreadTitleSnapshot(
                     candidate == newThreadTitle ||
                     candidate == legacyConversationTitle
             }
-    if (!canReplace) return ThreadTitleApplyResult(list, false, null)
+    if (!canReplace) return ThreadTitleApplyResult(list, false)
 
     val next =
         list.mapIndexed { i, existing ->
             if (i == idx) existing.copy(title = trimmedTitle, name = trimmedTitle) else existing
         }
-    return ThreadTitleApplyResult(sortThreadsForBridge(next), true, trimmedTitle)
+    return ThreadTitleApplyResult(sortThreadsForBridge(next), true)
 }
 
 internal data class ThreadTitleApplyResult(
     val threads: List<CodexThread>,
     val applied: Boolean,
-    val persistedName: String?,
 )
 
-private fun CodexService.applyAutomaticThreadTitle(
+private suspend fun CodexService.applyAutomaticThreadTitle(
     threadId: String,
     title: String,
     allowedCurrentTitles: Set<String>,
@@ -197,12 +167,21 @@ private fun CodexService.applyAutomaticThreadTitle(
             threadId = threadId,
             title = title,
             allowedCurrentTitles = allowedCurrentTitles,
-            persistedName = persistedThreadRename(threadId),
         )
     if (!result.applied) return false
-    publishThreads(result.threads)
-    result.persistedName?.let { persistThreadRename(threadId, it) }
-    scope.launch { runCatching { sendThreadNameSetRpc(threadId, result.persistedName.orEmpty()) } }
+    // Do not cache a failed write or publish an old row snapshot after an RPC.
+    val generation = connectionGeneration
+    try {
+        sendThreadNameSetRpc(threadId, title.trim())
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        android.util.Log.w("RemodexTitle", "Automatic thread/name/set failed", failure)
+        return false
+    }
+    if (generation != connectionGeneration) return false
+    val confirmed = applyAutomaticThreadTitleSnapshot(_threads.value, threadId, title, allowedCurrentTitles)
+    if (confirmed.applied) publishThreads(confirmed.threads)
     return true
 }
 
@@ -222,7 +201,7 @@ private suspend fun CodexService.generatedThreadTitleOrNull(
         ?.takeIf { it.isNotEmpty() }
         ?.let { cwd -> params["cwd"] = JSONValue.Str(cwd) }
 
-    return runCatching {
+    return try {
         val response = sendRequestImpl("thread/generateTitle", JSONValue.Obj(params))
         (response.result as? JSONValue.Obj)
             ?.map
@@ -230,7 +209,12 @@ private suspend fun CodexService.generatedThreadTitleOrNull(
             ?.stringValue
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
-    }.getOrNull()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        android.util.Log.w("RemodexTitle", "Automatic thread/generateTitle failed", failure)
+        null
+    }
 }
 
 private suspend fun CodexService.sendThreadNameSetRpc(
@@ -246,22 +230,6 @@ private suspend fun CodexService.sendThreadNameSetRpc(
             ),
         ),
     )
-}
-
-private fun CodexService.persistThreadRename(
-    threadId: String,
-    name: String,
-) {
-    val tid = normalizedThreadTitleId(threadId) ?: return
-    val trimmedName = name.trim()
-    if (trimmedName.isEmpty()) return
-    persistedThreadRenameById[tid] = trimmedName
-    val device = resolvedMacScopedPersistenceDeviceId()
-    if (device != null) {
-        macScopedSessionStore.saveThreadRenames(device, persistedThreadRenameById.toMap())
-    } else {
-        sessionPersistence.saveThreadRename(tid, trimmedName)
-    }
 }
 
 private fun CodexService.hasExistingUserChatMessage(threadId: String): Boolean =

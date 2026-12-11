@@ -65,7 +65,7 @@ internal suspend fun CodexService.syncThreadHistoryInternal(
         }
         requireCurrentRequest()
         val decoded = CodexThread.fromJsonObject(jsonObjectFromRpc(metadata))
-        publishThreads(upsertThreadRow(_threads.value, applyPersistedThreadRename(applyAuthoritativeProjectPathToServerThread(decoded))))
+        publishThreads(upsertThreadRow(_threads.value, applyAuthoritativeProjectPathToServerThread(decoded)))
         stage = "thread/items/list initial"
         suspend fun readRecent() = fetchRecentThreadHistory(tid, forceRefresh = refreshServerSnapshot) { method, params ->
             requireCurrentRequest()
