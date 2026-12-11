@@ -179,7 +179,7 @@ internal object ThreadHistoryDecoder {
                             threadId,
                             CodexMessageRole.system,
                             CodexMessageKind.commandExecution,
-                            "Context compacted",
+                            decodeContextCompactionPreview(itemObject),
                             turnId,
                             itemId,
                             ts,
@@ -277,6 +277,12 @@ internal object ThreadHistoryDecoder {
                     CodexMessageRole.system,
                     CodexMessageKind.commandExecution,
                     sanitizeTextForKind(CodexMessageKind.commandExecution, decodeCommandPreview(itemObject)),
+                )
+            "contextcompaction" ->
+                DecodedCompletedItem(
+                    CodexMessageRole.system,
+                    CodexMessageKind.commandExecution,
+                    sanitizeTextForKind(CodexMessageKind.commandExecution, decodeContextCompactionPreview(itemObject)),
                 )
             "imagegeneration", "imagegenerationcall", "imagegenerationend", "imageview" -> {
                 val imageAttachments = decodeGeneratedImageAttachments(itemObject)
@@ -866,23 +872,43 @@ internal object ThreadHistoryDecoder {
             .orEmpty()
     }
 
+    private fun extractItemStatusString(itemObject: Map<String, JSONValue>): String? =
+        when (val statusRaw = itemObject["status"]) {
+            is JSONValue.Str -> statusRaw.value.trim().takeIf { it.isNotEmpty() }
+            is JSONValue.Obj ->
+                statusRaw.map["type"]?.stringValue
+                    ?: statusRaw.map["statusType"]?.stringValue
+                    ?: statusRaw.map["status"]?.stringValue
+                    ?: statusRaw.stringValue
+            else -> statusRaw?.stringValue?.trim()?.takeIf { it.isNotEmpty() }
+        }
+
+    internal fun decodeContextCompactionPreview(
+        itemObject: Map<String, JSONValue>,
+        defaultRunning: Boolean = false,
+    ): String {
+        val status = extractItemStatusString(itemObject) ?: if (defaultRunning) "inProgress" else "completed"
+        val lower = status.lowercase()
+        return when {
+            lower.contains("fail") || lower.contains("error") -> "failed> Context compaction"
+            lower.contains("cancel") || lower.contains("abort") || lower.contains("stop") ->
+                "stopped> Context compaction"
+            lower.contains("inprogress") ||
+                lower.contains("in_progress") ||
+                lower.contains("running") ||
+                lower.contains("pending") ||
+                lower.contains("active") -> "running> Context compaction"
+            else -> "Context compacted"
+        }
+    }
+
     private fun decodeCommandPreview(itemObject: Map<String, JSONValue>): String {
         val cmd =
             firstString(
                 itemObject,
                 listOf("command", "cmd", "raw_command", "rawCommand", "input", "invocation"),
             ) ?: "command"
-        val statusRaw = itemObject["status"]
-        val status =
-            when (statusRaw) {
-                is JSONValue.Str -> statusRaw.value
-                is JSONValue.Obj ->
-                    statusRaw.map["type"]?.stringValue
-                        ?: statusRaw.map["statusType"]?.stringValue
-                        ?: statusRaw.map["status"]?.stringValue
-                        ?: "completed"
-                else -> statusRaw?.stringValue ?: "completed"
-            }
+        val status = extractItemStatusString(itemObject) ?: "completed"
         val phase =
             when {
                 status.contains("fail", ignoreCase = true) || status.contains("error", ignoreCase = true) ->

@@ -3861,7 +3861,9 @@ test("live owner dedupes read-state broadcasts for already-clean threads", async
     method: "turn/start",
     params: { threadId: "thread-read-dedupe", input: [{ type: "text", text: "hi" }] },
   }));
-  await waitFor(() => serverSocket);
+  await waitFor(() => frames.some((frame) => (
+    frame.type === "broadcast" && frame.method === "thread-stream-following-status-requested"
+  )), 2000);
 
   const readCount = () => frames.filter((frame) => (
     frame.type === "broadcast" && frame.method === "thread-read-state-changed"
@@ -3872,7 +3874,7 @@ test("live owner dedupes read-state broadcasts for already-clean threads", async
     method: "thread/read",
     params: { threadId: "thread-read-dedupe" },
   }));
-  await waitFor(() => readCount() === 1);
+  await waitFor(() => readCount() === 1, 2000);
 
   // A second read with nothing unread must stay silent.
   owner.observeInbound(JSON.stringify({

@@ -23,6 +23,8 @@ const {
 } = require("./bridge-status");
 const { createCodexTransport } = require("./codex-transport");
 const { createOpenCodeRuntime } = require("./opencode-runtime");
+const { createAntigravityRuntime, AGY_PINNED_SECTION_ID } = require("./antigravity-runtime");
+const { diagnostic: antigravityDiagnostic } = require("./ai-session-rpc");
 const { createRelayWatchdog } = require("./relay-watchdog");
 const {
   createThreadRolloutActivityWatcher,
@@ -769,10 +771,12 @@ function startBridge({
     process.exit(1);
   }
   const runtimeKey = createHash("sha256").update(config.codexEndpoint || resolveCodexHome()).digest("hex");
+  let resetAntigravityCatalogNotifications = () => {};
   const phoneServiceCatalog = require("./ai-session-catalog").createPhoneCatalogStore(
     path.join(resolveRemodexStateDir(), "ai-service-catalog.json"), deviceState.macDeviceId, config.codexEndpoint || null,
   );
   function resetPhoneServiceCatalog(phoneId = null) {
+    resetAntigravityCatalogNotifications();
     try { if (phoneId) phoneServiceCatalog.begin(phoneId); else phoneServiceCatalog.disconnect(); }
     catch (error) { console.error("[remodex] phone catalog reset", require("./ai-session-rpc").diagnostic(error)); }
   }
@@ -1151,6 +1155,35 @@ function startBridge({
       sendApplicationResponse(JSON.stringify(message), message);
     },
   });
+  const antigravityRuntime = createAntigravityRuntime({
+    stateDir: path.join(resolveRemodexStateDir(), "antigravity", runtimeKey),
+    onNotification(message) { sendApplicationResponse(JSON.stringify(message), message); },
+  });
+  resetAntigravityCatalogNotifications = () => antigravityRuntime.resetCatalogNotifications();
+  let lastAntigravityCatalog = {active: [], archived: []};
+  let antigravityCatalogError = null;
+  let antigravityRefreshError = null;
+  async function refreshAntigravityThreadCatalog() {
+    try {
+      await antigravityRuntime.refreshThreadCatalog();
+      antigravityRefreshError = null;
+    } catch (error) {
+      antigravityRefreshError = error;
+      console.warn("[remodex] Antigravity synchronization", antigravityDiagnostic(error));
+    }
+  }
+  function antigravityCatalog(archived) {
+    try {
+      lastAntigravityCatalog = antigravityRuntime.listThreadCatalog();
+      antigravityCatalogError = antigravityRefreshError;
+    } catch (error) {
+      if (antigravityCatalogError !== error) console.warn("[remodex] Antigravity catalog", antigravityDiagnostic(error));
+      antigravityCatalogError = error;
+    }
+    // Optional provider failure must not hide Codex or discard already known rows.
+    // Every degraded list response carries the original provider diagnostic below.
+    return archived ? lastAntigravityCatalog.archived : lastAntigravityCatalog.active;
+  }
   const voiceHandler = createVoiceHandler({
     sendCodexRequest,
     logPrefix: "[remodex]",
@@ -1274,6 +1307,9 @@ function startBridge({
     archivedOpenCodeThreadCatalog.clear();
     pendingLocalThreadCreationRequestsById.clear();
     openCodeThreadCatalog.clear();
+    Promise.resolve().then(() => antigravityRuntime.shutdown()).catch(error => {
+      console.warn("[remodex] Antigravity shutdown", antigravityDiagnostic(error));
+    });
     Promise.resolve().then(() => openCodeRuntime.shutdown()).catch((error) => {
       console.warn(`[remodex] OpenCode shutdown failed: ${error?.message || "unknown error"}`);
     });
@@ -1552,7 +1588,8 @@ function startBridge({
       && typeof parsedMessage.params?.cursor === "string"
       && parsedMessage.params.cursor.startsWith(OPEN_CODE_THREAD_LIST_CURSOR_PREFIX)) {
       const mixedCursor = decodeOpenCodeThreadListCursor(parsedMessage.params.cursor);
-      if (!mixedCursor || mixedCursor.archived !== (parsedMessage.params?.archived === true)) {
+      if (!mixedCursor || mixedCursor.archived !== (parsedMessage.params?.archived === true)
+        || (mixedCursor.sectionId ?? null) !== (parsedMessage.params?.sectionId ?? null)) {
         sendApplicationResponse(createJsonRpcErrorResponse(
           parsedMessage.id, new Error("Invalid mixed thread list cursor"), "invalid_thread_list_cursor"
         ));
@@ -1577,6 +1614,25 @@ function startBridge({
       && openCodeRuntime.ownsClientResponse(parsedMessage)) {
       Promise.resolve().then(() => openCodeRuntime.handleClientResponse(parsedMessage)).catch((error) => {
         console.warn(`[remodex] OpenCode response failed: ${error?.message || "unknown error"}`);
+      });
+      return;
+    }
+    if (parsedMessage?.id != null && !parsedMessage.method && antigravityRuntime.ownsClientResponse(parsedMessage)) {
+      try { antigravityRuntime.handleClientResponse(parsedMessage); }
+      catch (error) { console.warn("[remodex] Antigravity approval", antigravityDiagnostic(error)); }
+      return;
+    }
+    if (antigravityRuntime.shouldHandleRequest(parsedMessage)) {
+      const originalInput = Array.isArray(parsedMessage.params?.input) ? parsedMessage.params.input : null;
+      inlineUploadedTurnImages(parsedMessage, undefined, { includeDescription: true }).then(request => antigravityRuntime.handleRequest(
+        originalInput && request !== parsedMessage ? {...request, _originalInput: originalInput} : request
+      )).then(result => {
+        if (parsedMessage.id != null) sendApplicationResponse(JSON.stringify({id: parsedMessage.id, result}));
+      }).catch(error => {
+        if (parsedMessage.id != null) sendApplicationResponse(JSON.stringify({id: parsedMessage.id, error: {
+          code: Number.isInteger(error.code) ? error.code : -32000, message: error.message,
+          data: {stage: parsedMessage.method, diagnostic: antigravityDiagnostic(error)},
+        }}));
       });
       return;
     }
@@ -1671,7 +1727,13 @@ function startBridge({
     if (handleGitRequest(rawMessage, sendApplicationResponse, {
       codexAppPath: config.codexAppPath,
       sendCodexRequest,
-      listOpenCodeSessions: () => openCodeRuntime.listAllSessions(),
+      // Existing safety hook covers all non-Codex sessions, including archived bindings.
+      listOpenCodeSessions: async () => {
+        const other = await openCodeRuntime.listAllSessions();
+        await antigravityRuntime.refreshThreadCatalog();
+        const agy = antigravityRuntime.listThreadCatalog({includeHidden: true});
+        return [...other, ...agy.active, ...agy.archived];
+      },
     })) {
       return;
     }
@@ -1871,19 +1933,33 @@ function startBridge({
       queueEndpointBoundResponse(sanitizedMessage, replyId);
       return;
     }
-    const sendMerged = () => queueEndpointBoundResponse(
-      mergeOpenCodeThreadsIntoListResponse(
+    // Only explicitly pinned AGY rows may join the shared Pinned section.
+    if (listRequest.sectionId != null && listRequest.sectionId !== AGY_PINNED_SECTION_ID) {
+      queueEndpointBoundResponse(sanitizedMessage, replyId);
+      return;
+    }
+    antigravityRuntime.notifyHiddenThreads();
+    const sendMerged = () => {
+      let merged = mergeOpenCodeThreadsIntoListResponse(
         sanitizedMessage,
-        [...(listRequest.archived ? archivedOpenCodeThreadCatalog : openCodeThreadCatalog).values()],
-        listRequest
-      ),
-      replyId
-    );
+        [...(listRequest.archived ? archivedOpenCodeThreadCatalog : openCodeThreadCatalog).values(),
+          ...antigravityCatalog(listRequest.archived)],
+        {...listRequest, includeRuntimeSection: listRequest.sectionId === AGY_PINNED_SECTION_ID}
+      );
+      if (antigravityCatalogError) {
+        const response = safeParseJSON(merged);
+        if (response?.result) {
+          response.result.remodexRuntimeErrors = {antigravity: antigravityDiagnostic(antigravityCatalogError)};
+          merged = JSON.stringify(response);
+        }
+      }
+      queueEndpointBoundResponse(merged, replyId);
+    };
     if (listRequest.cursor) {
       sendMerged();
       return;
     }
-    const refresh = refreshOpenCodeThreadCatalog();
+    const refresh = Promise.all([refreshOpenCodeThreadCatalog(), refreshAntigravityThreadCatalog()]);
     const timeoutMs = listRequest.archived ? 2_500 : 750;
     Promise.race([
       refresh,
@@ -2385,6 +2461,7 @@ function startBridge({
       pendingOpenCodeThreadListRequests.set(String(requestId), {
         cursor: Boolean(parsed.params?.cursor),
         archived: parsed.params?.archived === true,
+        sectionId: parsed.params?.sectionId,
         limit: parsed.params?.limit,
         openCodeOffset: mixedCursor?.openCodeOffset
           ?? (parsed.params?.cursor ? Number.MAX_SAFE_INTEGER : 0),
@@ -2430,7 +2507,7 @@ function startBridge({
       if (parsed?.method === "turn/started" || parsed?.method === "turn/completed" || parsed?.method === "turn/failed" || parsed?.method === "thread/reverted") {
         const params = parsed.params;
         const threadId = threadIdFromRequestParams(params) || params?.turn?.threadId;
-        if (!openCodeRuntime.handlesThreadId(threadId)) {
+        if (!openCodeRuntime.handlesThreadId(threadId) && !antigravityRuntime.handlesThreadId(threadId)) {
           composerPredictions.observe(parsed)?.catch(error => {
             console.warn("[remodex] operation=composer-prediction-live", error);
           });
@@ -2459,7 +2536,7 @@ function startBridge({
       || trackedRequest.method === "thread/resume") {
       // One walk over the rows for both enrichers instead of one traversal each.
       forEachThreadRowInResponse(trackedRequest.method, parsed, (thread) => {
-        if (thread.runtimeProvider === "opencode") {
+        if (thread.runtimeProvider === "opencode" || thread.runtimeProvider === "antigravity") {
           return;
         }
         if (!config.codexEndpoint) {
@@ -5977,6 +6054,7 @@ function routeLocalRuntimeSettingsRequest(message, {
 // carry the OpenCode offset alongside Codex's opaque cursor. This bounds each
 // relay frame without losing either provider's older pages.
 function mergeOpenCodeThreadsIntoListResponse(rawMessage, openCodeThreads, options = {}) {
+  if (options.sectionId != null && !options.includeRuntimeSection) return rawMessage;
   const response = safeParseBridgeResponse(rawMessage);
   if (!response?.result || !Array.isArray(openCodeThreads)) {
     return rawMessage;
@@ -5996,21 +6074,23 @@ function mergeOpenCodeThreadsIntoListResponse(rawMessage, openCodeThreads, optio
     return oversizedThreadListError(response.id, "Codex returned more thread rows than the requested limit");
   }
   const openCodeRows = openCodeThreads
-    .filter((row) => row && typeof row.id === "string")
-    .sort((a, b) => threadListTimestamp(b.updatedAt ?? b.createdAt)
+    .filter((row) => row && typeof row.id === "string" && (options.sectionId == null || row.sectionId === options.sectionId))
+    .sort((a, b) => options.sectionId != null
+      ? (a.sectionPosition || 0) - (b.sectionPosition || 0) || a.id.localeCompare(b.id)
+      : threadListTimestamp(b.updatedAt ?? b.createdAt)
       - threadListTimestamp(a.updatedAt ?? a.createdAt) || a.id.localeCompare(b.id));
   const seen = new Set(codexRows.map((row) => row?.id));
   const rows = codexRows.slice();
   let offset = Math.min(Math.max(0, options.openCodeOffset || 0), openCodeRows.length);
   const codexCursor = result.nextCursor ?? result.next_cursor ?? null;
   const setPage = () => {
-    const merged = rows.slice().sort((a, b) =>
+    const merged = options.sectionId != null ? rows.slice() : rows.slice().sort((a, b) =>
       threadListTimestamp(b.updatedAt ?? b.createdAt) - threadListTimestamp(a.updatedAt ?? a.createdAt)
     );
     result[key] = merged;
     if (result.payload && Array.isArray(result.payload[key])) result.payload[key] = merged;
     result.nextCursor = offset < openCodeRows.length
-      ? encodeOpenCodeThreadListCursor({ codexCursor, openCodeOffset: offset, archived: options.archived === true })
+      ? encodeOpenCodeThreadListCursor({ codexCursor, openCodeOffset: offset, archived: options.archived === true, sectionId: options.sectionId })
       : codexCursor;
     if (Object.hasOwn(result, "next_cursor")) result.next_cursor = result.nextCursor;
     return JSON.stringify(response);
@@ -6043,11 +6123,12 @@ function mergeOpenCodeThreadsIntoListResponse(rawMessage, openCodeThreads, optio
   return encoded;
 }
 
-function encodeOpenCodeThreadListCursor({ codexCursor, openCodeOffset, archived }) {
+function encodeOpenCodeThreadListCursor({ codexCursor, openCodeOffset, archived, sectionId }) {
   return OPEN_CODE_THREAD_LIST_CURSOR_PREFIX + Buffer.from(JSON.stringify({
     c: codexCursor,
     o: openCodeOffset,
     a: archived,
+    ...(sectionId != null ? {s: sectionId} : {}),
   })).toString("base64url");
 }
 
@@ -6058,7 +6139,8 @@ function decodeOpenCodeThreadListCursor(value) {
     if (!cursor || !Number.isSafeInteger(cursor.o) || cursor.o < 0 || typeof cursor.a !== "boolean") return null;
     if (cursor.c != null && typeof cursor.c !== "string"
       && (typeof cursor.c !== "object" || Array.isArray(cursor.c))) return null;
-    return { codexCursor: cursor.c, openCodeOffset: cursor.o, archived: cursor.a };
+    if (cursor.s != null && typeof cursor.s !== "string") return null;
+    return { codexCursor: cursor.c, openCodeOffset: cursor.o, archived: cursor.a, ...(cursor.s != null ? {sectionId: cursor.s} : {}) };
   } catch {
     return null;
   }

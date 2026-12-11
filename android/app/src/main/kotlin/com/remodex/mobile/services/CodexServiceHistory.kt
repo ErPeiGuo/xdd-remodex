@@ -26,21 +26,23 @@ internal suspend fun CodexService.syncThreadHistoryInternal(
     threadId: String,
     force: Boolean,
     replaceInFlight: Boolean = false,
+    resetFromServer: Boolean = false,
 ) {
     if (!sessionReady) return
     val tid = threadId.trim().ifEmpty { return }
     val cacheTrimmed = tid in messageTimelineStore.trimmedHistoryThreads
     val cacheEpoch = messageTimelineStore.historyCacheEpochs[tid]
-    val resetGapBoundary = cacheTrimmed || _threadHistoryPaginationByThread.value[tid]?.initialTurnsLoaded != true
     if (!force && !cacheTrimmed && hydratedThreadIds.contains(tid)) return
     val generation = connectionGeneration
     val ticket = loadingHistory.begin(tid, replaceInFlight) ?: return
     val replacement = sourceReplacements[tid]
     val reversion = historyReversions[tid]
-    val previousTail = messagesByThread.value[tid].orEmpty().lastOrNull {
-        !it.itemId.isNullOrBlank() && !it.turnId.isNullOrBlank() &&
-            it.deliveryState == com.remodex.mobile.core.model.CodexMessageDeliveryState.confirmed
-    }?.takeIf { replacement == null && reversion == null && it.turnId?.startsWith("ipc-turn-") != true }?.let { it.turnId!! to it.itemId!! }
+    val existingConfirmedKeys = messagesByThread.value[tid].orEmpty().mapNotNull { m ->
+        if (m.deliveryState != com.remodex.mobile.core.model.CodexMessageDeliveryState.confirmed || m.isStreaming) return@mapNotNull null
+        val tId = m.turnId?.takeIf { it.isNotBlank() && !it.startsWith("ipc-turn-") } ?: return@mapNotNull null
+        val iId = m.itemId?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        tId to iId
+    }.toSet()
     fun requireCurrentRequest() {
         requireHistoryConnection(generation)
         loadingHistory.requireCurrent(tid, ticket)
@@ -51,8 +53,9 @@ internal suspend fun CodexService.syncThreadHistoryInternal(
     var activityRevision: String? = null
     var stage = "thread/read metadata"
     _olderHistoryErrorByThread.value = _olderHistoryErrorByThread.value - tid
+    val refreshServerSnapshot = resetFromServer
     try {
-        val metadata = fetchThreadMetadata(tid) { method, params ->
+        val metadata = fetchThreadMetadata(tid, forceRefresh = false) { method, params ->
             readInitialThreadRpc(tid, method, params, ::sendRequestImpl).also { response ->
                 requireCurrentRequest()
                 val receipt = com.remodex.mobile.core.model.CodexThreadReadState.decode(response.result?.objectValue?.get("readState"))
@@ -64,7 +67,7 @@ internal suspend fun CodexService.syncThreadHistoryInternal(
         val decoded = CodexThread.fromJsonObject(jsonObjectFromRpc(metadata))
         publishThreads(upsertThreadRow(_threads.value, applyPersistedThreadRename(applyAuthoritativeProjectPathToServerThread(decoded))))
         stage = "thread/items/list initial"
-        suspend fun readRecent() = fetchRecentThreadHistory(tid) { method, params ->
+        suspend fun readRecent() = fetchRecentThreadHistory(tid, forceRefresh = refreshServerSnapshot) { method, params ->
             requireCurrentRequest()
             readInitialThreadRpc(tid, method, params, ::sendRequestImpl).also { requireCurrentRequest() }
         }
@@ -85,28 +88,56 @@ internal suspend fun CodexService.syncThreadHistoryInternal(
         val threadObject = page.threadObject(metadata.map)
         val messages = ThreadHistoryDecoder.decodeFromThreadRead(tid, threadObject)
         requireCurrentRequest()
+        val oldestPageKey = page.turns.firstOrNull()?.objectValue?.let { turnObj ->
+            val tId = turnObj["id"]?.stringValue?.takeIf { it.isNotBlank() }
+            val iId = turnObj["items"]?.arrayValue?.firstOrNull()?.objectValue?.get("id")?.stringValue?.takeIf { it.isNotBlank() }
+            if (tId != null && iId != null) tId to iId else null
+        }
+        val hasOlderLocalRowsOutsidePage = existingConfirmedKeys.any { it !in page.itemKeys }
+        val hasDiscontinuousGap =
+            page.itemPage &&
+                page.nextCursor != null &&
+                replacement == null &&
+                reversion == null &&
+                hasOlderLocalRowsOutsidePage &&
+                (oldestPageKey == null || oldestPageKey !in existingConfirmedKeys)
+        val shouldReplaceConfirmedCache =
+            (resetFromServer || hasDiscontinuousGap) && replacement == null && reversion == null
         if (reversion != null) messageTimelineStore.replaceRevertedHistory(tid, messages, reversion, ::requireCurrentRequest)
-        else if (messages.isNotEmpty()) messageTimelineStore.mergeThreadHistory(
+        else if (shouldReplaceConfirmedCache && messages.isNotEmpty()) {
+            // Manual refresh or a discontinuous local cache must rebuild cleanly from the
+            // latest authoritative server window (preserving pending/streaming live rows)
+            // instead of retaining stale/out-of-order confirmed cache rows.
+            messageTimelineStore.replaceDiscontinuousHistory(tid, messages, ::requireCurrentRequest)
+        } else if (messages.isNotEmpty()) messageTimelineStore.mergeThreadHistory(
             tid, messages, isItemPage = page.itemPage, requireCurrentRequest = ::requireCurrentRequest,
         )
         requireCurrentRequest()
-        if (!page.itemPage) rehydrateRunningTurnFromThreadRead(tid, threadObject)
+        // For item-paginated threads, synthetic turn wrappers from thread/items/list omit turn status;
+        // inspect only metadata.map so explicit active runtime status still restores without misreading idle turns.
+        rehydrateRunningTurnFromThreadRead(tid, if (page.itemPage) metadata.map else threadObject)
+        if (tid.startsWith("antigravity:") &&
+            decoded.runtimeStatus == com.remodex.mobile.core.model.ThreadRuntimeStatus.Idle &&
+            messagesByThread.value[tid].orEmpty().none { it.deliveryState == com.remodex.mobile.core.model.CodexMessageDeliveryState.pending } &&
+            (tid in _runningTurnIdByThread.value ||
+                tid in _protectedRunningFallbackThreadIds.value ||
+                messagesByThread.value[tid].orEmpty().any { it.isStreaming })) {
+            noteTurnFinished(tid)
+        }
         ContextWindowUsageCodec.decodeFromThreadReadThreadObject(threadObject)?.let { applyLiveContextWindowUsage(tid, it) }
-        markThreadHistoryPage(tid, page, messages.firstOrNull()?.turnId, messages.firstOrNull()?.id, initialLoad = true, activityRevision = activityRevision, resetCursor = cacheTrimmed || replacement != null || reversion != null)
+        markThreadHistoryPage(
+            tid,
+            page,
+            messages.firstOrNull()?.turnId,
+            messages.firstOrNull()?.id,
+            initialLoad = true,
+            activityRevision = activityRevision,
+            resetCursor = cacheTrimmed || replacement != null || reversion != null || shouldReplaceConfirmedCache,
+        )
         messageTimelineStore.trimmedHistoryThreads.remove(tid)
         if (reversion != null) historyReversions.computeIfPresent(tid) { _, current -> if (current === reversion) null else current }
         if (replacement != null) sourceReplacements.remove(tid, replacement)
         if (!sourceReplacements.containsKey(tid) && !historyReversions.containsKey(tid)) hydratedThreadIds.add(tid)
-        if (page.itemPage && previousTail != null && previousTail !in page.itemKeys && page.nextCursor != null) {
-            // Keep a resumable cursor instead of walking an unbounded reconnect gap.
-            // User-driven history loads fill this window before the older cached boundary.
-            _threadHistoryPaginationByThread.update { states ->
-                val state = states[tid] ?: return@update states
-                states + (tid to state.copy(recentGapCursor = page.nextCursor,
-                    recentGapTail = previousTail, recentGapAnchor = messages.firstOrNull()?.id,
-                    recentGapOwnsBoundary = resetGapBoundary || state.recentGapOwnsBoundary))
-            }
-        }
 
     } catch (e: kotlinx.coroutines.CancellationException) {
         throw e
@@ -311,7 +342,12 @@ internal suspend fun CodexService.refreshInFlightTurnStateInternal(threadId: Str
         }
 
     if (predictionCheck != null) {
-        predictionStore.checked(tid, predictionCheck, snapshot.latestSuccessfulTurnId)?.let { requestComposerPrediction(it) }
+        predictionStore.checked(
+            tid,
+            predictionCheck,
+            snapshot.latestSuccessfulTurnId,
+            snapshot.latestSuccessfulTurnRevision,
+        )?.let { requestComposerPrediction(it) }
     }
     return when (val action = ThreadTurnRecovery.actionFor(snapshot)) {
         is ThreadTurnRecoveryAction.Running -> {
@@ -332,6 +368,28 @@ internal suspend fun CodexService.refreshInFlightTurnStateInternal(threadId: Str
 internal suspend fun CodexService.catchUpThreadAfterSelectionOrReconnect(threadId: String): Boolean {
     val tid = threadId.trim().ifEmpty { return false }
     if (threadRuntimeSelection.awaitingFirstTurn(tid, connectionGeneration)) return true
+    val isAntigravity = tid.startsWith("antigravity:")
+    if (isAntigravity) {
+        val history = try {
+            syncThreadHistoryInternal(tid, force = true, replaceInFlight = true)
+            true
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (_: Exception) {
+            false
+        }
+        val refreshed = refreshInFlightTurnStateInternal(tid)
+        val isRunning = _runningTurnIdByThread.value.containsKey(tid) || _protectedRunningFallbackThreadIds.value.contains(tid)
+        if (refreshed) {
+            val stage = if (isRunning) "thread/resume live mirroring" else "thread/resume runtime settings"
+            try { ensureThreadResumedInternal(tid, force = true) }
+            catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) {
+                recordThreadHistoryFailure(tid, stage, e)
+                return false
+            }
+        }
+        return history
+    }
     val refreshed = refreshInFlightTurnStateInternal(tid)
     val isRunning = _runningTurnIdByThread.value.containsKey(tid) || _protectedRunningFallbackThreadIds.value.contains(tid)
     if (refreshed && isRunning) {
@@ -344,8 +402,9 @@ internal suspend fun CodexService.catchUpThreadAfterSelectionOrReconnect(threadI
             return false
         }
     }
+    val forceHistory = isRunning || !hydratedThreadIds.contains(tid)
     val history = try {
-        syncThreadHistoryInternal(tid, force = isRunning)
+        syncThreadHistoryInternal(tid, force = forceHistory, replaceInFlight = false)
         true
     } catch (e: kotlinx.coroutines.CancellationException) { throw e }
     catch (_: Exception) {
@@ -425,7 +484,7 @@ internal suspend fun CodexService.refreshConversationInternal(threadId: String) 
     if (!sessionReady) throw CodexServiceError.Disconnected
     val generation = connectionGeneration
     refreshConversationStages(
-        loadHistory = { syncThreadHistoryInternal(tid, force = true, replaceInFlight = true) },
+        loadHistory = { syncThreadHistoryInternal(tid, force = true, replaceInFlight = true, resetFromServer = true) },
         resumeSubscription = {
             requireHistoryConnection(generation)
             ensureThreadResumedInternal(tid, force = true)

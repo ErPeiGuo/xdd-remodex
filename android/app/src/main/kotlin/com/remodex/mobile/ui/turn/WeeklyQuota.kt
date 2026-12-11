@@ -98,23 +98,49 @@ internal fun WeeklyQuotaMoreMenu(
     items: @Composable () -> Unit,
 ) {
     val repository = LocalCodexRepository.current
+    val activeThreadId by repository.activeThreadId.collectAsStateWithLifecycle()
+    val threads by repository.threads.collectAsStateWithLifecycle()
+    val agySnapshot by repository.antigravityAccount.collectAsStateWithLifecycle()
+    val activeThread = remember(activeThreadId, threads) { threads.firstOrNull { it.id == activeThreadId } }
+    val isAgyActive = activeThreadId?.startsWith("antigravity:") == true
+    val agyEnabled = agySnapshot?.enabled == true
+    val agyModel = if (isAgyActive) activeThread?.model else null
+    val agyWeekly = remember(agySnapshot, agyModel) { agySnapshot?.takeIf { it.enabled }?.weeklyBucketForModel(agyModel) }
+    val agyFiveHour = remember(agySnapshot, agyModel) { agySnapshot?.takeIf { it.enabled }?.fiveHourBucketForModel(agyModel) }
+
     val window = currentWeeklyQuota()
-    val label = weeklyQuotaLabel(window)
+    val codexLabel = weeklyQuotaLabel(window)
+    val agyLabel = if (agyWeekly == null) stringResource(R.string.agy_quota_unknown)
+        else stringResource(R.string.agy_quota_summary, agyWeekly.remainingPercent)
+
+    val badgePercent: Int? = when {
+        sessionPanel && isAgyActive -> agyWeekly?.remainingPercent
+        !sessionPanel && isAgyActive && agyWeekly != null -> agyWeekly.remainingPercent
+        window != null -> window.remainingPercent
+        agyEnabled -> agyWeekly?.remainingPercent
+        else -> null
+    }
+    val badgeAccessibilityLabel = when {
+        sessionPanel && isAgyActive -> agyLabel
+        !sessionPanel && agyEnabled -> "Codex $codexLabel · $agyLabel"
+        else -> codexLabel
+    }
+
     val color = MaterialTheme.colorScheme.primary
     val track = MaterialTheme.colorScheme.outlineVariant
-    var usageOpen by remember { mutableStateOf(false) }
+    var usageSheetProvider by remember { mutableStateOf<UsageQuotaProvider?>(null) }
     var infoDeviceId by remember { mutableStateOf<String?>(null) }
     val badge: @Composable () -> Unit = {
         Box(Modifier.size(36.dp).clearAndSetSemantics {}, contentAlignment = Alignment.Center) {
-            if (window == null) {
+            if (badgePercent == null) {
                 Box(Modifier.size(36.dp).border(BorderStroke(2.dp, track), CircleShape))
             } else {
                 CircularProgressIndicator(
-                    progress = { window.remainingPercent / 100f }, modifier = Modifier.size(36.dp),
+                    progress = { badgePercent / 100f }, modifier = Modifier.size(36.dp),
                     color = color, trackColor = track, strokeWidth = 2.dp, gapSize = 0.dp,
                 )
             }
-            Text(window?.remainingPercent?.toString() ?: "—", maxLines = 1, softWrap = false,
+            Text(badgePercent?.toString() ?: "—", maxLines = 1, softWrap = false,
                 style = MaterialTheme.typography.labelMedium.copy(
                     fontSize = (12f / androidx.compose.ui.platform.LocalDensity.current.fontScale.coerceAtLeast(1f)).sp,
                     lineHeight = (16f / androidx.compose.ui.platform.LocalDensity.current.fontScale.coerceAtLeast(1f)).sp,
@@ -122,12 +148,12 @@ internal fun WeeklyQuotaMoreMenu(
         }
     }
     // A detail sheet replaces the popup; ordinary dismissals keep the return-to-anchor transition.
-    val transition = if (usageOpen || infoDeviceId != null) null else updateTransition(expanded, label = "Quota menu")
+    val transition = if (usageSheetProvider != null || infoDeviceId != null) null else updateTransition(expanded, label = "Quota menu")
     val atSource = transition == null || (!expanded && !transition.currentState && !transition.isRunning)
     Box {
         RemodexCircleIconButton(
             onClick = { setExpanded(true) },
-            contentDescription = "$description · $label", size = 48.dp, icon = { if (atSource) badge() },
+            contentDescription = "$description · $badgeAccessibilityLabel", size = 48.dp, icon = { if (atSource) badge() },
         )
         val width = if (sessionPanel) {
             val available = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp.dp - 24.dp
@@ -135,17 +161,25 @@ internal fun WeeklyQuotaMoreMenu(
             available.coerceIn(48.dp, preferred)
         } else null
         if (transition != null) RemodexAnchoredMenu(transition, onDismiss = { setExpanded(false) }, panelWidth = width, badge = badge) {
-            val openUsage = {
+            val openUsage: (UsageQuotaProvider) -> Unit = { provider ->
                 setExpanded(false)
-                usageOpen = true
+                usageSheetProvider = provider
             }
             if (sessionPanel) {
-                SessionInfoOverview(window, running, openUsage, onOpenSettings?.let { open ->
-                    {
-                        setExpanded(false)
-                        open()
-                    }
-                })
+                SessionInfoOverview(
+                    quota = window,
+                    agyWeekly = agyWeekly,
+                    agyFiveHour = agyFiveHour,
+                    isAntigravity = isAgyActive,
+                    running = running,
+                    onUsage = { openUsage(if (isAgyActive) UsageQuotaProvider.Antigravity else UsageQuotaProvider.Codex) },
+                    onSettings = onOpenSettings?.let { open ->
+                        {
+                            setExpanded(false)
+                            open()
+                        }
+                    },
+                )
                 environment?.invoke()
                 val deviceId by repository.relayMacDeviceId.collectAsStateWithLifecycle()
                 DropdownMenuItem(text = { Text(stringResource(R.string.host_system_info)) }, enabled = deviceId != null,
@@ -153,23 +187,34 @@ internal fun WeeklyQuotaMoreMenu(
             } else {
                 DropdownMenuItem(text = {
                     Column {
-                        Text(label)
+                        Text(if (agyEnabled) "Codex · $codexLabel" else codexLabel)
                         window?.resetsAt?.let { Text(weeklyQuotaCountdown(it), style = MaterialTheme.typography.bodySmall) }
                     }
-                }, onClick = openUsage)
+                }, onClick = { openUsage(UsageQuotaProvider.Codex) })
+                if (agyEnabled) {
+                    DropdownMenuItem(text = {
+                        Column {
+                            Text(agyLabel)
+                            agyWeekly?.resetAt?.let { Text(weeklyQuotaCountdown(it), style = MaterialTheme.typography.bodySmall) }
+                        }
+                    }, onClick = { openUsage(UsageQuotaProvider.Antigravity) })
+                }
             }
             HorizontalDivider()
             items()
         }
     }
-    if (usageOpen) {
-        val thread by repository.activeThreadId.collectAsStateWithLifecycle()
-        ThreadUsageStatusBottomSheet(true, { usageOpen = false }, thread.orEmpty(), repository)
+    usageSheetProvider?.let { provider ->
+        ThreadUsageStatusBottomSheet(
+            visible = true,
+            onDismiss = { usageSheetProvider = null },
+            threadId = activeThreadId.orEmpty(),
+            repository = repository,
+            initialProvider = provider,
+        )
     }
     infoDeviceId?.let { device ->
-        val thread by repository.activeThreadId.collectAsStateWithLifecycle()
-        val threads by repository.threads.collectAsStateWithLifecycle()
-        val cwd = threads.firstOrNull { it.id == thread }?.cwd
+        val cwd = activeThread?.cwd
         com.remodex.mobile.ui.mydevices.HostSystemInfoSheet(repository, device, cwd) { infoDeviceId = null }
     }
 }

@@ -63,18 +63,29 @@ internal class ThreadRuntimeSelection(var defaults: ThreadModelSelection) {
     @Synchronized
     fun resolve(threadId: String?, threads: List<CodexThread>, models: List<CodexModelOption>): ThreadModelSelection {
         val thread = threads.firstOrNull { it.id == threadId }
-        val selected = overrides[threadId]
-            ?: thread?.model?.takeIf { it.isNotBlank() }?.let { ThreadModelSelection(it, thread.reasoningEffort) }
-            ?: defaults
+        val isAntigravityThread = threadId?.startsWith("antigravity:")
+        val scopedModels = if (isAntigravityThread != null) {
+            models.filter { it.model.startsWith("antigravity/") == isAntigravityThread }
+        } else {
+            models
+        }
+        fun matchesProvider(id: String?): Boolean =
+            id != null && (isAntigravityThread == null || id.startsWith("antigravity/") == isAntigravityThread)
+
+        val selected = overrides[threadId]?.takeIf { matchesProvider(it.modelId) }
+            ?: thread?.model?.takeIf { it.isNotBlank() && matchesProvider(it) }?.let { ThreadModelSelection(it, thread.reasoningEffort) }
+            ?: defaults.takeIf { matchesProvider(it.modelId) }
+            ?: ThreadModelSelection(null, null)
         val selectedId = selected.modelId?.trim()?.takeIf { it.isNotEmpty() }
         val model = if (selectedId != null) {
-            models.firstOrNull { it.id == selectedId || it.model == selectedId }
+            scopedModels.firstOrNull { it.id == selectedId || it.model == selectedId }
         } else {
-            models.firstOrNull { it.isDefault } ?: models.firstOrNull()
+            scopedModels.firstOrNull { it.isDefault } ?: scopedModels.firstOrNull()
         }
         val supported = model?.supportedReasoningEfforts.orEmpty().map { it.reasoningEffort }
         val effort = selected.reasoningEffort?.trim()?.takeIf { it.isNotEmpty() }
         val resolvedEffort = when {
+            isAntigravityThread == true -> null
             threadId in reportedEfforts -> effort
             overrides[threadId] == null && thread?.reasoningEffort != null -> effort
             supported.isEmpty() -> effort
@@ -88,7 +99,9 @@ internal class ThreadRuntimeSelection(var defaults: ThreadModelSelection) {
 
     @Synchronized
     fun select(threadId: String?, selection: ThreadModelSelection) {
-        defaults = selection
+        if (threadId == null || !threadId.startsWith("antigravity:")) {
+            defaults = selection
+        }
         if (threadId != null) {
             overrides[threadId] = selection
             changes[threadId] = snapshotVersion(threadId) + 1

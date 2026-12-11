@@ -64,11 +64,12 @@ internal suspend fun CodexService.startTurnInternal(
 
     suspend fun sendTurnStartWithImageFallback(threadId: String): RPCMessage {
         var effectiveCollaborationMode = collaborationMode?.takeIf { supportsTurnCollaborationMode }
-        var includeStructuredSkillItems = supportsStructuredSkillInput && skillMentions.isNotEmpty()
-        var includeStructuredMentionItems = supportsStructuredMentionInput && fileMentions.isNotEmpty()
-        var includesServiceTier = shouldWireServiceTier(supportsServiceTier, _selectedServiceTier.value != null)
+        val isAntigravity = threadId.startsWith("antigravity:")
+        var includeStructuredSkillItems = !isAntigravity && supportsStructuredSkillInput && skillMentions.isNotEmpty()
+        var includeStructuredMentionItems = !isAntigravity && supportsStructuredMentionInput && fileMentions.isNotEmpty()
+        var includesServiceTier = !isAntigravity && shouldWireServiceTier(supportsServiceTier, _selectedServiceTier.value != null)
         var effortWireMode: TurnStartEffortWireMode? =
-            selectedReasoningEffortForThread(threadId)?.let { TurnStartEffortWireMode.UseEffort }
+            selectedReasoningEffortForThread(threadId)?.takeUnless { isAntigravity }?.let { TurnStartEffortWireMode.UseEffort }
         var didDowngradePlanModeForRuntime = false
         while (true) {
             val params =
@@ -277,8 +278,9 @@ internal suspend fun CodexService.steerTurnInternal(
 
     val pendingId = messageTimelineStore.appendPendingUserMessage(tid, trimmed, readyAttachments)
     var imageUrlKey = "url"
-    var includeStructuredSkillItems = supportsStructuredSkillInput && skillMentions.isNotEmpty()
-    var includeStructuredMentionItems = supportsStructuredMentionInput && fileMentions.isNotEmpty()
+    val isAntigravity = threadId.startsWith("antigravity:")
+        var includeStructuredSkillItems = !isAntigravity && supportsStructuredSkillInput && skillMentions.isNotEmpty()
+    var includeStructuredMentionItems = !isAntigravity && supportsStructuredMentionInput && fileMentions.isNotEmpty()
     try {
         while (true) {
             val params =
@@ -558,6 +560,58 @@ private fun shouldRetryTurnStartWithoutCollaborationMode(error: Throwable): Bool
         message.contains("invalid")
 }
 
+internal fun buildAntigravityInterruptParams(
+    threadId: String,
+    turnId: String?,
+): JSONValue.Obj {
+    val params = LinkedHashMap<String, JSONValue>(2)
+    params["threadId"] = JSONValue.Str(threadId)
+    val resolvedTurnId = turnId?.trim()?.takeIf { it.isNotEmpty() }
+    if (resolvedTurnId != null) {
+        params["turnId"] = JSONValue.Str(resolvedTurnId)
+    }
+    return JSONValue.Obj(params)
+}
+
+internal fun shouldMarkAntigravityTurnFinishedAfterInterrupt(
+    response: RPCMessage,
+    requestedTurnId: String?,
+    currentRunningTurnId: String?,
+): Boolean {
+    val result = response.result?.objectValue ?: return false
+    if (result["confirmed"]?.boolValue != true) return false
+    val requested = requestedTurnId?.trim()?.takeIf { it.isNotEmpty() }
+    val current = currentRunningTurnId?.trim()?.takeIf { it.isNotEmpty() }
+    if (requested != null && current != null && current != requested) return false
+    if (requested == null && current != null) return false
+    return true
+}
+
+internal suspend fun interruptAntigravityTurn(
+    threadId: String,
+    requestedTurnId: String?,
+    currentRunningTurnId: () -> String?,
+    sendRequest: suspend (String, JSONValue.Obj) -> RPCMessage,
+    onConfirmedFinished: (String) -> Unit,
+): Boolean {
+    val tid = threadId.trim()
+    if (tid.isEmpty()) throw CodexServiceError.InvalidInput("Missing thread id")
+    val resolvedTurnId =
+        requestedTurnId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: currentRunningTurnId()?.trim()?.takeIf { it.isNotEmpty() }
+    val response = sendRequest("turn/interrupt", buildAntigravityInterruptParams(tid, resolvedTurnId))
+    val shouldFinish =
+        shouldMarkAntigravityTurnFinishedAfterInterrupt(
+            response = response,
+            requestedTurnId = resolvedTurnId,
+            currentRunningTurnId = currentRunningTurnId(),
+        )
+    if (shouldFinish) {
+        onConfirmedFinished(tid)
+    }
+    return shouldFinish
+}
+
 internal suspend fun CodexService.interruptTurnInternal(
     threadId: String,
     hintTurnId: String?,
@@ -565,6 +619,17 @@ internal suspend fun CodexService.interruptTurnInternal(
     if (!sessionReady) throw CodexServiceError.Disconnected
     val tid = threadId.trim()
     if (tid.isEmpty()) throw CodexServiceError.InvalidInput("Missing thread id")
+
+    if (tid.startsWith("antigravity:")) {
+        interruptAntigravityTurn(
+            threadId = tid,
+            requestedTurnId = hintTurnId,
+            currentRunningTurnId = { _runningTurnIdByThread.value[tid] },
+            sendRequest = { method, params -> sendRequestImpl(method, params) },
+            onConfirmedFinished = { finishedThreadId -> noteTurnFinished(finishedThreadId) },
+        )
+        return
+    }
 
     var turnId =
         hintTurnId?.trim()?.takeIf { it.isNotEmpty() }
@@ -670,13 +735,30 @@ internal suspend fun fetchLatestTurnSnapshot(
     threadId: String,
     request: suspend (String, JSONValue.Obj) -> RPCMessage,
 ): ThreadTurnInterruptSnapshot {
-    val metadata = fetchThreadMetadata(threadId, request)
+    val metadata = fetchThreadMetadata(threadId, request = request)
     val page = fetchThreadHistoryPage(threadId, null, limit = 1, itemsView = "summary", request = request)
     val snapshot = ThreadTurnSnapshot.fromThreadObject(page.threadObject(metadata.map))
     val latest = page.turns.lastOrNull()?.objectValue
-    return snapshot.copy(latestSuccessfulTurnId = latest?.get("id")?.stringValue?.takeIf {
+    val latestCompletedId = latest?.get("id")?.stringValue?.takeIf {
         latest["status"]?.stringValue == "completed" && snapshot.interruptibleTurnId == null && !snapshot.hasInterruptibleTurnWithoutId
-    })
+    }
+    val latestRevision =
+        if (latestCompletedId != null) {
+            val latestItems = latest["items"]?.arrayValue.orEmpty()
+            val lastItemId =
+                latest["lastItemId"]?.stringValue?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: latestItems.lastOrNull()?.objectValue?.get("id")?.stringValue?.trim()?.takeIf { it.isNotEmpty() }
+            val itemCount =
+                latest["itemCount"]?.longValue
+                    ?: latestItems.size.takeIf { latest["items"] != null }?.toLong()
+            listOfNotNull(lastItemId, itemCount?.toString()).joinToString("#").ifEmpty { null }
+        } else {
+            null
+        }
+    return snapshot.copy(
+        latestSuccessfulTurnId = latestCompletedId,
+        latestSuccessfulTurnRevision = latestRevision,
+    )
 }
 
 private fun shouldRetryInterruptSnakeCase(e: CodexServiceError.RpcFailure): Boolean {

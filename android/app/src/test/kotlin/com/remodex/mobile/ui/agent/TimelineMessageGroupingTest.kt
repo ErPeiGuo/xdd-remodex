@@ -633,4 +633,174 @@ class TimelineMessageGroupingTest {
             listOf(search).deriveTransientActivityStatus(true, "turn-1"),
         )
     }
+
+    @Test
+    fun antigravityActiveTurn_collapsesInterleavedCommandsAndFileChangesIntoSingleWorkGroup() {
+        val agyThread = "antigravity:desktop:conv-1"
+        val turnId = "$agyThread:step:10"
+        val user = CodexMessage(
+            id = "u1", threadId = agyThread, role = CodexMessageRole.user,
+            kind = CodexMessageKind.chat, text = "修复离车续传", createdAt = t0, turnId = turnId,
+        )
+        val stepsCard = plan("p1").copy(threadId = agyThread, turnId = turnId)
+        val c1 = cmd("c1").copy(threadId = agyThread, turnId = turnId)
+        val f1 = file("f1").copy(threadId = agyThread, turnId = turnId)
+        val c2 = cmd("c2").copy(threadId = agyThread, turnId = turnId)
+        val f2 = file("f2").copy(threadId = agyThread, turnId = turnId)
+        val streamingReply = CodexMessage(
+            id = "a1", threadId = agyThread, role = CodexMessageRole.assistant,
+            kind = CodexMessageKind.chat, text = "正在验证单测…", createdAt = t0.plusSeconds(10),
+            turnId = turnId, isStreaming = true,
+        )
+
+        val items = listOf(user, stepsCard, c1, f1, c2, f2, streamingReply).toTimelineListItems(
+            collapseLatestTurn = false,
+            activeTurnId = turnId,
+        )
+
+        assertEquals(3, items.size)
+        assertIs<TimelineListItem.Single>(items[0]).also { assertEquals("u1", it.message.id) }
+        assertIs<TimelineListItem.AssistantWorkGroup>(items[1]).also {
+            assertEquals(listOf("c1", "f1", "c2", "f2"), it.messages.map { m -> m.id })
+        }
+        assertIs<TimelineListItem.Single>(items[2]).also { assertEquals("a1", it.message.id) }
+    }
+
+    @Test
+    fun toTimelineListItems_omitsEmptyStreamingAssistantPlaceholderRows() {
+        val user = CodexMessage(
+            id = "u1", threadId = "t1", role = CodexMessageRole.user,
+            kind = CodexMessageKind.chat, text = "查一下日志", createdAt = t0, turnId = "turn-1",
+        )
+        val emptyStreaming = CodexMessage(
+            id = "a-placeholder", threadId = "t1", role = CodexMessageRole.assistant,
+            kind = CodexMessageKind.chat, text = "   ", createdAt = t0.plusSeconds(1),
+            turnId = "turn-1", isStreaming = true,
+        )
+        val emptySettled = CodexMessage(
+            id = "a-empty-settled", threadId = "t1", role = CodexMessageRole.assistant,
+            kind = CodexMessageKind.chat, text = "", createdAt = t0.plusSeconds(2),
+            turnId = "turn-1", isStreaming = false,
+        )
+
+        val items = listOf(user, emptyStreaming, emptySettled).toTimelineListItems(
+            collapseLatestTurn = false,
+            activeTurnId = "turn-1",
+        )
+
+        assertEquals(1, items.size)
+        assertIs<TimelineListItem.Single>(items.single()).also { assertEquals("u1", it.message.id) }
+    }
+
+    @Test
+    fun antigravityCompletedTurn_keepsEveryAssistantReplyVisibleAndFoldsOnlySystemWorkSegments() {
+        val agyThread = "antigravity:desktop:conv-2"
+        val turnId = "$agyThread:step:2141"
+        val user = CodexMessage(
+            id = "u1", threadId = agyThread, role = CodexMessageRole.user,
+            kind = CodexMessageKind.chat, text = "修复问题", createdAt = t0, turnId = turnId,
+        )
+        val thinking1 = CodexMessage(
+            id = "th1", threadId = agyThread, role = CodexMessageRole.system,
+            kind = CodexMessageKind.thinking, text = "排查日志", reasoningSummary = mapOf(0 to "排查日志"),
+            createdAt = t0.plusSeconds(1), turnId = turnId,
+        )
+        val c1 = cmd("c1").copy(threadId = agyThread, turnId = turnId)
+        val f1 = file("f1").copy(threadId = agyThread, turnId = turnId)
+        val mainReply = CodexMessage(
+            id = "a-main", threadId = agyThread, role = CodexMessageRole.assistant,
+            kind = CodexMessageKind.chat, text = "找到并修复了两个核心原因，已打包发布 fix207。",
+            createdAt = t0.plusSeconds(30), turnId = turnId,
+        )
+        val c2 = cmd("c2").copy(threadId = agyThread, turnId = turnId)
+        val followupReply = CodexMessage(
+            id = "a-tail", threadId = agyThread, role = CodexMessageRole.assistant,
+            kind = CodexMessageKind.chat, text = "目前服务运行正常。",
+            createdAt = t0.plusSeconds(40), turnId = turnId,
+        )
+
+        val items = listOf(user, thinking1, c1, f1, mainReply, c2, followupReply).toTimelineListItems(
+            collapseLatestTurn = true,
+        )
+
+        assertEquals(5, items.size)
+        assertIs<TimelineListItem.Single>(items[0]).also { assertEquals("u1", it.message.id) }
+        assertIs<TimelineListItem.AssistantWorkGroup>(items[1]).also {
+            assertEquals(listOf("th1", "c1", "f1"), it.messages.map { m -> m.id })
+            assertFalse(it.showDuration)
+        }
+        assertIs<TimelineListItem.Single>(items[2]).also { assertEquals("a-main", it.message.id) }
+        assertIs<TimelineListItem.AssistantWorkGroup>(items[3]).also {
+            assertEquals(listOf("c2"), it.messages.map { m -> m.id })
+            assertTrue(it.showDuration)
+        }
+        assertIs<TimelineListItem.Single>(items[4]).also { assertEquals("a-tail", it.message.id) }
+    }
+
+    @Test
+    fun transientActivityStatus_derivesContextCompactionAndClearsAfterCompletion() {
+        val compactingCodex =
+            cmd("compact-codex").copy(
+                text = "running> Context compaction",
+                turnId = "turn-1",
+            )
+        val compactingAgyCmd =
+            cmd("compact-agy").copy(
+                itemId = "turn-1:step:4:compact",
+                text = "running> 正在压缩上下文…",
+                turnId = "turn-1",
+            )
+        val compactingAgyNote =
+            CodexMessage(
+                id = "compact-agy-note",
+                threadId = "antigravity:desktop:c1",
+                role = CodexMessageRole.system,
+                kind = CodexMessageKind.thinking,
+                text = "正在压缩上下文…",
+                reasoningSummary = mapOf(0 to "正在压缩上下文…"),
+                createdAt = t0.plusSeconds(1),
+                turnId = "turn-1",
+                itemId = "turn-1:step:4:compact:note",
+            )
+        val blankAssistantPlaceholder =
+            CodexMessage(
+                id = "placeholder-1",
+                threadId = "antigravity:desktop:c1",
+                role = CodexMessageRole.assistant,
+                kind = CodexMessageKind.chat,
+                text = "",
+                createdAt = t0.plusSeconds(2),
+                turnId = "turn-1",
+                isStreaming = true,
+            )
+
+        assertEquals(
+            TimelineActivityLabel(com.remodex.mobile.R.string.activity_compacting),
+            listOf(compactingCodex, blankAssistantPlaceholder).deriveTransientActivityStatus(true, "turn-1"),
+        )
+        assertEquals(
+            TimelineActivityLabel(com.remodex.mobile.R.string.activity_compacting),
+            listOf(compactingAgyCmd).deriveTransientActivityStatus(true, "turn-1"),
+        )
+        assertEquals(
+            TimelineActivityLabel(com.remodex.mobile.R.string.activity_compacting),
+            listOf(compactingAgyCmd, compactingAgyNote, blankAssistantPlaceholder)
+                .deriveTransientActivityStatus(true, "turn-1"),
+        )
+        assertEquals(
+            TimelineActivityLabel(com.remodex.mobile.R.string.activity_compacting),
+            emptyList<CodexMessage>().deriveTransientActivityStatus(false, null, isCompactingContext = true),
+        )
+
+        val settledAgyCmd = compactingAgyCmd.copy(text = "completed> 已压缩上下文")
+        val settledCodex = compactingCodex.copy(text = "Context compacted")
+        assertEquals(
+            TimelineActivityLabel(com.remodex.mobile.R.string.activity_working),
+            listOf(settledCodex).deriveTransientActivityStatus(true, "turn-1"),
+        )
+        assertEquals(
+            TimelineActivityLabel(com.remodex.mobile.R.string.turn_top_bar_thinking),
+            listOf(settledAgyCmd, compactingAgyNote).deriveTransientActivityStatus(true, "turn-1"),
+        )
+    }
 }

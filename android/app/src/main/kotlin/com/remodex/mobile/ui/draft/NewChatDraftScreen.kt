@@ -126,6 +126,7 @@ private fun NewChatDraftContent(
     val threads by repository.threads.collectAsStateWithLifecycle()
     val availableModels by repository.availableModels.collectAsStateWithLifecycle()
     val isLoadingModels by repository.isLoadingModels.collectAsStateWithLifecycle()
+    val modelCatalogError by repository.modelsErrorMessage.collectAsStateWithLifecycle()
     var selectedModelId by remember(route.id) { mutableStateOf(repository.selectedModelId.value) }
     var selectedReasoningEffort by remember(route.id) { mutableStateOf(repository.selectedReasoningEffort.value) }
     val selectedAccessMode by repository.selectedAccessMode.collectAsStateWithLifecycle()
@@ -246,6 +247,7 @@ private fun NewChatDraftContent(
             runtimeLoadingLabel,
             availableModels,
             isLoadingModels,
+            modelCatalogError,
             selectedModelId,
             selectedReasoningEffort,
             selectedAccessMode,
@@ -254,6 +256,7 @@ private fun NewChatDraftContent(
             buildRuntimeControlsState(
                 models = availableModels,
                 isLoadingModels = isLoadingModels,
+                modelCatalogError = modelCatalogError,
                 selectedModelId = selectedModelId,
                 selectedReasoningEffort = selectedReasoningEffort,
                 selectedAccessMode = selectedAccessMode,
@@ -350,7 +353,7 @@ private fun NewChatDraftContent(
                 check(repository.currentTrustedMacDeviceId.value == deviceId) { recoveryDeviceChanged }
                 repository.setActiveThreadId(target)
                 stage = "set-reasoning"
-                repository.setSelectedReasoningEffort(reasoningEffort)
+                if (model?.startsWith("antigravity/") != true) repository.setSelectedReasoningEffort(reasoningEffort)
                 stage = "first-turn"
                 check(repository.currentTrustedMacDeviceId.value == deviceId) { recoveryDeviceChanged }
                 if (review == null) {
@@ -564,6 +567,7 @@ private fun NewChatDraftContent(
                 onSelectModel = { option ->
                     selectedModelId = option.id
                     selectedReasoningEffort = null
+                    if (option.id.startsWith("antigravity/")) isPlanModeEnabled = false
                 },
                 onSelectReasoningEffort = { option -> selectedReasoningEffort = option.id.takeUnless { it == TURN_COMPOSER_RUNTIME_AUTO_ID } },
                 onSelectAccessMode = { option ->

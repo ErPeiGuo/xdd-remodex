@@ -1,6 +1,8 @@
 package com.remodex.mobile.ui.turn
 
 import android.annotation.SuppressLint
+import android.content.Intent
+import android.net.Uri
 import android.webkit.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
@@ -27,10 +29,13 @@ import com.remodex.mobile.services.*
 import com.remodex.mobile.ui.LocalCodexRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
+import java.util.concurrent.ConcurrentHashMap
 
 @Composable
 internal fun InteractivePageCard(reference: InteractivePageReference, onOpen: () -> Unit) {
@@ -47,6 +52,8 @@ internal fun InteractivePageCard(reference: InteractivePageReference, onOpen: ()
 }
 
 private const val MAX_HTML_BYTES = 100 * 1024 * 1024
+private const val MAX_RELATIVE_ASSET_BYTES = 16 * 1024 * 1024
+private const val RELATIVE_ASSET_TIMEOUT_MS = 15_000L
 
 @Composable
 internal fun InteractivePageDialog(reference: InteractivePageReference, cwd: String?, onDismiss: () -> Unit) {
@@ -60,12 +67,35 @@ internal fun InteractivePageDialog(reference: InteractivePageReference, cwd: Str
 internal fun FileHtmlPreview(reference: InteractivePageReference, cwd: String?, service: WorkspaceFileTransferService,
     visualize: Boolean, onDismiss: () -> Unit) {
     key(reference, cwd, service) {
-        HtmlPreviewDialog(reference.title, reference.path, onDismiss, actions = {
-            PreviewFileActions(resolve = {
-                val info = service.info(reference.path, cwd)
-                PreviewOriginal(info.fileName, "text/html") { service.copyTo(info, cwd, it) {} }
-            })
-        }) { progress ->
+        val assetCache = remember(reference, cwd, service) { ConcurrentHashMap<String, ByteArray>() }
+        val loadRelativeAsset: (String) -> ByteArray? = remember(reference, cwd, service) {
+            { relativeWorkspacePath ->
+                assetCache[relativeWorkspacePath] ?: runBlocking(Dispatchers.IO) {
+                    withTimeoutOrNull(RELATIVE_ASSET_TIMEOUT_MS) {
+                        val info = service.info(relativeWorkspacePath, cwd)
+                        if (info.byteLength <= 0 || info.byteLength > MAX_RELATIVE_ASSET_BYTES) return@withTimeoutOrNull null
+                        val output = ByteArrayOutputStream(info.byteLength.toInt())
+                        service.copyTo(info, cwd, output) {}
+                        output.toByteArray().also { bytes ->
+                            if (assetCache.size < 64) assetCache[relativeWorkspacePath] = bytes
+                        }
+                    }
+                }
+            }
+        }
+        HtmlPreviewDialog(
+            title = reference.title,
+            diagnosticPath = reference.path,
+            baseDocumentPath = reference.path,
+            loadRelativeAsset = loadRelativeAsset,
+            onDismiss = onDismiss,
+            actions = {
+                PreviewFileActions(resolve = {
+                    val info = service.info(reference.path, cwd)
+                    PreviewOriginal(info.fileName, "text/html") { service.copyTo(info, cwd, it) {} }
+                })
+            },
+        ) { progress ->
             val info = service.info(reference.path, cwd)
             if (info.byteLength > MAX_HTML_BYTES) throw FileTransferFailure("interactive_page", "page_too_large", "Interactive page exceeds 100 MiB")
             val output = ByteArrayOutputStream(info.byteLength.toInt())
@@ -80,11 +110,18 @@ internal fun FileHtmlPreview(reference: InteractivePageReference, cwd: String?, 
 
 @Composable
 internal fun InlineHtmlPreview(html: String, onDismiss: () -> Unit) {
-    HtmlPreviewDialog("HTML", "conversation HTML block", onDismiss, actions = {
-        PreviewFileActions(resolve = { PreviewOriginal("preview.html", "text/html") { output ->
-            withContext(Dispatchers.IO) { output.write(html.toByteArray(Charsets.UTF_8)) }
-        } })
-    }) {
+    HtmlPreviewDialog(
+        title = "HTML",
+        diagnosticPath = "conversation HTML block",
+        baseDocumentPath = null,
+        loadRelativeAsset = null,
+        onDismiss = onDismiss,
+        actions = {
+            PreviewFileActions(resolve = { PreviewOriginal("preview.html", "text/html") { output ->
+                withContext(Dispatchers.IO) { output.write(html.toByteArray(Charsets.UTF_8)) }
+            } })
+        },
+    ) {
         if (html.length > MAX_HTML_BYTES || html.toByteArray(Charsets.UTF_8).size > MAX_HTML_BYTES)
             throw FileTransferFailure("interactive_page", "page_too_large", "Interactive page exceeds 100 MiB")
         html
@@ -93,8 +130,15 @@ internal fun InlineHtmlPreview(html: String, onDismiss: () -> Unit) {
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-private fun HtmlPreviewDialog(title: String, diagnosticPath: String, onDismiss: () -> Unit,
-    actions: @Composable () -> Unit, loadDocument: suspend ((Long, Long) -> Unit) -> String) {
+private fun HtmlPreviewDialog(
+    title: String,
+    diagnosticPath: String,
+    baseDocumentPath: String?,
+    loadRelativeAsset: ((String) -> ByteArray?)?,
+    onDismiss: () -> Unit,
+    actions: @Composable () -> Unit,
+    loadDocument: suspend ((Long, Long) -> Unit) -> String,
+) {
     val context = LocalContext.current
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var attempt by remember { mutableIntStateOf(0) }
@@ -110,7 +154,11 @@ private fun HtmlPreviewDialog(title: String, diagnosticPath: String, onDismiss: 
     LaunchedEffect(attempt) {
         try {
             pageRouter = withContext(Dispatchers.Default) {
-                InteractivePageRequestRouter(loadDocument { bytes, size -> transferred = bytes; total = size })
+                InteractivePageRequestRouter(
+                    document = loadDocument { bytes, size -> transferred = bytes; total = size },
+                    baseDocumentPath = baseDocumentPath,
+                    loadRelativeAsset = loadRelativeAsset,
+                )
             }
         } catch (cancelled: CancellationException) { throw cancelled }
         catch (error: Exception) { fail(error) }
@@ -137,7 +185,10 @@ private fun HtmlPreviewDialog(title: String, diagnosticPath: String, onDismiss: 
                     val router = pageRouter
                     if (failure != null) Column(Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(stringResource(R.string.interactive_page_failed))
-                        Text((failure as? FileTransferFailure)?.code ?: "unknown", style = MaterialTheme.typography.bodySmall)
+                        val detail = (failure as? FileTransferFailure)?.let { "${it.code}: ${it.message}" }
+                            ?: failure?.message?.takeIf { it.isNotBlank() }
+                            ?: "unknown"
+                        Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         TextButton(onClick = { attempt++ }) { Text(stringResource(R.string.workspace_text_preview_retry)) }
                     } else if (router == null) Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         CircularProgressIndicator()
@@ -153,19 +204,45 @@ private fun HtmlPreviewDialog(title: String, diagnosticPath: String, onDismiss: 
                                 )
                                 webView = this
                                 settings.javaScriptEnabled = true
+                                settings.domStorageEnabled = true
+                                settings.useWideViewPort = true
+                                settings.loadWithOverviewMode = true
+                                settings.builtInZoomControls = true
+                                settings.displayZoomControls = false
+                                settings.mediaPlaybackRequiresUserGesture = false
                                 settings.allowFileAccess = false
                                 settings.allowContentAccess = false
-                                settings.domStorageEnabled = false
-                                settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                                settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                                 settings.javaScriptCanOpenWindowsAutomatically = false
-                                settings.setSupportMultipleWindows(true)
-                                CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
+                                webChromeClient = WebChromeClient()
                                 webViewClient = object : WebViewClient() {
-                                    override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean = true
+                                    override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                                        val target = request.url?.toString().orEmpty()
+                                        if (target.startsWith("${InteractivePagePolicy.URL}#") ||
+                                            target.startsWith("${InteractivePagePolicy.URL}?") ||
+                                            target == InteractivePagePolicy.URL
+                                        ) {
+                                            return false
+                                        }
+                                        if (InteractivePagePolicy.allowedResource(target) &&
+                                            (target.startsWith("https://", ignoreCase = true) || target.startsWith("http://", ignoreCase = true))
+                                        ) {
+                                            runCatching {
+                                                ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                                            }
+                                        }
+                                        return true
+                                    }
                                     override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
                                         val response = router.intercept(request.url.toString(), request.isForMainFrame, request.method) ?: return null
-                                        return WebResourceResponse(response.mime, "UTF-8", response.status, response.reason,
-                                            mapOf("Content-Security-Policy" to InteractivePagePolicy.contentSecurityPolicy, "Cache-Control" to "no-store", "X-Content-Type-Options" to "nosniff"), ByteArrayInputStream(response.bytes))
+                                        return WebResourceResponse(
+                                            response.mime,
+                                            if (response.mime.startsWith("text/") || response.mime == "application/javascript" || response.mime == "application/json" || response.mime == "image/svg+xml") "UTF-8" else null,
+                                            response.status,
+                                            response.reason,
+                                            mapOf("Cache-Control" to "no-store"),
+                                            ByteArrayInputStream(response.bytes),
+                                        )
                                     }
                                     override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
                                         if (request.isForMainFrame) fail(FileTransferFailure("interactive_webview", "webview_${error.errorCode}", error.description.toString()))

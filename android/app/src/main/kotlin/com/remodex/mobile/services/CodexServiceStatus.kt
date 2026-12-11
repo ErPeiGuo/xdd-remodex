@@ -131,6 +131,56 @@ private fun shouldRetryRateLimitsWithEmptyParams(e: Throwable): Boolean {
         lowered.contains("missing field params")
 }
 
+internal suspend fun CodexService.refreshAntigravityAccountForRepository(force: Boolean = false) =
+    withContext(Dispatchers.IO) {
+        refreshAntigravityAccountInternal(force)
+    }
+
+private const val ANTIGRAVITY_ACCOUNT_COOLDOWN_MS = 30_000L
+
+internal suspend fun CodexService.refreshAntigravityAccountInternal(force: Boolean = false) {
+    val generation: Long
+    synchronized(antigravityAccountLock) {
+        if (!sessionReady) return
+        if (antigravityAccountInFlight) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (!force && _antigravityAccount.value != null && now - antigravityAccountLastFetchMs < ANTIGRAVITY_ACCOUNT_COOLDOWN_MS) {
+            return
+        }
+        antigravityAccountInFlight = true
+        _isLoadingAntigravityAccount.value = true
+        generation = connectionGeneration
+    }
+    try {
+        val response = sendRequestImpl("remodex/antigravity/account/read", JSONValue.Obj(emptyMap()))
+        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+        val resultObject = response.result?.objectValue
+            ?: throw CodexServiceError.InvalidResponse("Antigravity account response missing result")
+        val snapshot = com.remodex.mobile.core.model.decodeAntigravityAccountSnapshot(resultObject)
+        synchronized(antigravityAccountLock) {
+            if (!sessionReady || connectionGeneration != generation) return
+            _antigravityAccount.value = snapshot
+            _antigravityAccountError.value = null
+            antigravityAccountLastFetchMs = android.os.SystemClock.elapsedRealtime()
+        }
+    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        android.util.Log.w("RemodexAntigravity", "operation=remodex/antigravity/account/read stage=refresh", failure)
+        synchronized(antigravityAccountLock) {
+            if (sessionReady && connectionGeneration == generation) {
+                _antigravityAccountError.value = failure.message?.takeIf { it.isNotBlank() }
+                    ?: failure.javaClass.simpleName
+            }
+        }
+    } finally {
+        synchronized(antigravityAccountLock) {
+            antigravityAccountInFlight = false
+            _isLoadingAntigravityAccount.value = false
+        }
+    }
+}
+
 internal fun CodexService.clearAccountQuota(waitForReconnect: Boolean = false) {
     synchronized(rateLimitRefreshGuard) {
         rateLimitRefreshGuard.reset(waitForReconnect)
@@ -139,5 +189,12 @@ internal fun CodexService.clearAccountQuota(waitForReconnect: Boolean = false) {
         _isLoadingRateLimits.value = false
         _rateLimitsErrorMessage.value = null
         _hasResolvedRateLimitsSnapshot.value = false
+    }
+    synchronized(antigravityAccountLock) {
+        antigravityAccountInFlight = false
+        antigravityAccountLastFetchMs = 0L
+        _antigravityAccount.value = null
+        _isLoadingAntigravityAccount.value = false
+        _antigravityAccountError.value = null
     }
 }

@@ -497,13 +497,13 @@ function imageMimeTypeFromHeader(header) {
 
 // A runtime on another filesystem needs the original bytes inline. The normal
 // local Codex path uses localImage and avoids reading the upload into the bridge.
-async function inlineUploadedTurnImages(message, root = workspaceUploadRoot()) {
-  if (!['turn/start', 'turn/steer'].includes(message?.method) || !Array.isArray(message?.params?.input)) return message;
+async function inlineUploadedTurnImages(message, root = workspaceUploadRoot(), options = {}) {
+  if (!['turn/start', 'turn/steer', 'remodex/queue/add'].includes(message?.method) || !Array.isArray(message?.params?.input)) return message;
   const items = message.params.input;
   const isUpload = (item) => item?.type === 'localImage' && isCompletedUploadPath(root, item.path);
   if (!items.some(isUpload)) return message;
   try {
-    return await encodeUploadedTurnImages(message, isUpload, root);
+    return await encodeUploadedTurnImages(message, isUpload, root, options);
   } catch (error) {
     error.attachmentStage = 'uploaded_image_input';
     if (!error.errorCode) error.errorCode = 'image_upload_read_failed';
@@ -511,7 +511,7 @@ async function inlineUploadedTurnImages(message, root = workspaceUploadRoot()) {
   }
 }
 
-async function encodeUploadedTurnImages(message, isUpload, root) {
+async function encodeUploadedTurnImages(message, isUpload, root, options = {}) {
   const input = [];
   let remaining = MAX_IMAGE_READ_BYTES;
   for (const item of message.params.input) {
@@ -523,6 +523,10 @@ async function encodeUploadedTurnImages(message, isUpload, root) {
     const { bytes, mimeType } = await readUploadedTurnImage(realPath, remaining);
     remaining -= bytes.length;
     const image = { type: 'image', url: `data:${mimeType};base64,${bytes.toString('base64')}` };
+    if (options?.includeDescription === true) {
+      const name = path.basename(realPath);
+      if (name) image.description = name;
+    }
     if (item.detail != null) image.detail = item.detail;
     input.push(image);
   }

@@ -83,6 +83,11 @@ internal object CommandHumanizer {
         }
 
         return when {
+            Regex("""\bcontext\s+(?:compacted|compaction)\b|\bcompacting\s+context\b""").containsMatchIn(l) ||
+                line.contains("正在压缩上下文") ||
+                line.contains("已压缩上下文") ->
+                CommandHumanizedLabel(if (isRunning) "Compacting" else "Compacted", "context")
+
             Regex("""\bread_file\b|\bview_file\b|filesystem\.read|functions\.read\b""").containsMatchIn(l) ->
                 CommandHumanizedLabel(if (isRunning) "Reading" else "Read", pathFromQuotedOrNamed())
 

@@ -152,7 +152,15 @@ internal fun TurnComposerBar(
     val locks = remember(model) { model.deriveInteractionLocks() }
     val agentLightChrome = isAgentLightChrome()
     val colors = MaterialTheme.colorScheme
-    val hint = stringResource(if (isFollowUp) R.string.turn_composer_reply_hint else R.string.turn_composer_hint)
+    val isAntigravity = runtimeControls.isAntigravity || runtimeControls.model.selected.id.startsWith("antigravity/")
+    val hint = stringResource(
+        when {
+            isAntigravity && isFollowUp -> R.string.agy_composer_reply_hint
+            isAntigravity -> R.string.agy_composer_hint
+            isFollowUp -> R.string.turn_composer_reply_hint
+            else -> R.string.turn_composer_hint
+        },
+    )
     val inputStyle = MaterialTheme.typography.composerInput
     val chat = colors.conversationColors()
     val primaryActionColors = IconButtonDefaults.filledIconButtonColors(
@@ -385,7 +393,7 @@ internal fun TurnComposerBar(
                                         modelSheetOpen = true
                                         onOpenModelPicker()
                                     },
-                                    modifier = Modifier.weight(1f, fill = false).widthIn(max = 152.dp),
+                                    modifier = Modifier.weight(1f, fill = false).widthIn(max = 228.dp),
                                 )
                                 if (isPlanModeEnabled) {
                                     ComposerPlanModeBadge(
@@ -452,6 +460,7 @@ internal fun TurnComposerBar(
                     onPickFiles = onPickFiles,
                     onTakePhoto = onTakePhoto,
                     onSetPlanModeEnabled = onSetPlanModeEnabled,
+                    supportsPlan = !runtimeControls.isAntigravity,
                 )
             }
         }
@@ -462,6 +471,7 @@ internal fun TurnComposerBar(
 private fun ComposerAddButton(
     modifier: Modifier,
     enabled: Boolean,
+    supportsPlan: Boolean,
     isPlanModeEnabled: Boolean,
     onPickImages: () -> Unit,
     onPickFiles: () -> Unit,
@@ -511,6 +521,7 @@ private fun ComposerAddButton(
             val planLabel = stringResource(R.string.turn_plan_mode_chip)
             DropdownMenuItem(
                 text = { Text(if (isPlanModeEnabled) "$planLabel: on" else planLabel) },
+                enabled = supportsPlan,
                 onClick = { showActions = false; onSetPlanModeEnabled(!isPlanModeEnabled) },
             )
         }

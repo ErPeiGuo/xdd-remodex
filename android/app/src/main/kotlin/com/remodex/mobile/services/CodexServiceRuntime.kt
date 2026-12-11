@@ -16,6 +16,13 @@ import kotlinx.coroutines.sync.withLock
 internal suspend fun CodexService.refreshModelsInternal() {
     if (!sessionReady) throw CodexServiceError.Disconnected
     if (!_isLoadingModels.compareAndSet(false, true)) return
+    val connection = webSocket
+    val generation = connectionGeneration
+    fun requireCurrentHost() {
+        if (connection !== webSocket || generation != connectionGeneration) {
+            throw kotlinx.coroutines.CancellationException("Model request belongs to a replaced host")
+        }
+    }
     try {
         val response =
             sendRequestImpl(
@@ -42,10 +49,32 @@ internal suspend fun CodexService.refreshModelsInternal() {
                 runCatching { CodexModelOption.fromJsonObject(jsonObjectFromRpc(obj)) }.getOrNull()
             }.filter { it.model.isNotBlank() || it.id.isNotBlank() }
 
+        requireCurrentHost()
         _availableModels.value = decoded
         _modelsErrorMessage.value = null
+        try {
+            val extra = sendRequestImpl("remodex/antigravity/models", JSONValue.Obj(emptyMap()))
+            val rows = extra.result?.objectValue?.get("data")?.arrayValue
+                ?: throw CodexServiceError.InvalidResponse("Antigravity models missing data")
+            val agy = rows.map { row ->
+                val obj = row as? JSONValue.Obj ?: throw CodexServiceError.InvalidResponse("Invalid Antigravity model")
+                CodexModelOption.fromJsonObject(jsonObjectFromRpc(obj))
+            }
+            requireCurrentHost()
+            _availableModels.value = decoded + agy
+        } catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel
+        } catch (error: Exception) {
+            requireCurrentHost()
+            // Old bridges have no optional runtime endpoint; other failures remain visible.
+            if (error !is CodexServiceError.RpcFailure || error.rpcError.code != -32601) {
+                android.util.Log.w("RemodexAntigravity", "stage=models", error)
+                _modelsErrorMessage.value = "Antigravity: ${error.message ?: error.javaClass.simpleName}"
+            }
+        }
         normalizeRuntimeSelectionsAfterModelsUpdate()
+    } catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel
     } catch (e: Throwable) {
+        requireCurrentHost()
         _modelsErrorMessage.value = e.message ?: e.javaClass.simpleName
         throw e
     } finally {

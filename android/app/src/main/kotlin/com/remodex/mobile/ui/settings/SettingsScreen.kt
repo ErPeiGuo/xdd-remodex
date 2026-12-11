@@ -229,22 +229,40 @@ private fun SettingsContent(
     var currentDetailId by rememberSaveable(deviceId) { mutableStateOf<String?>(null) }
     val files = androidx.compose.runtime.key(deviceId) { rememberAuthFileActions(authProfiles) }
     var addOpen by rememberSaveable(deviceId) { mutableStateOf(false) }
+    var antigravityAccount by rememberSaveable(deviceId) { mutableStateOf(false) }
     val authScope = androidx.compose.runtime.key(authProfiles) { rememberCoroutineScope() }
-    if (usageOpen) com.remodex.mobile.ui.turn.ThreadUsageStatusBottomSheet(true, { usageOpen = false }, activeThread.orEmpty(), repository)
+    val agySnapshot by repository.antigravityAccount.collectAsStateWithLifecycle()
+    val agyLoading by repository.isLoadingAntigravityAccount.collectAsStateWithLifecycle()
+    if (usageOpen) com.remodex.mobile.ui.turn.ThreadUsageStatusBottomSheet(
+        visible = true,
+        onDismiss = { usageOpen = false },
+        threadId = activeThread.orEmpty(),
+        repository = repository,
+        initialProvider = if (antigravityAccount) com.remodex.mobile.ui.turn.UsageQuotaProvider.Antigravity else com.remodex.mobile.ui.turn.UsageQuotaProvider.Codex,
+    )
     Scaffold(modifier = modifier, containerColor = MaterialTheme.colorScheme.conversationColors().reading, topBar = {
         RemodexPageHeader(stringResource(page.title), navigateBack, actions = {
             if (page == SettingsPage.HOME) SettingsPaletteButton()
             if (page == SettingsPage.ACCOUNT) {
-                androidx.compose.material3.IconButton(onClick = { authScope.launch { authProfiles.refresh(forceLiveQuota = true) } },
-                    enabled = connected && authProfiles.busy == null) {
-                    if (authProfiles.busy == "list" || authProfiles.busy == "runtime-quota") {
+                val isRefreshing = if (antigravityAccount) agyLoading else (authProfiles.busy == "list" || authProfiles.busy == "runtime-quota")
+                val canRefresh = if (antigravityAccount) connected && !agyLoading else connected && authProfiles.busy == null
+                androidx.compose.material3.IconButton(
+                    onClick = {
+                        authScope.launch {
+                            if (antigravityAccount) repository.refreshAntigravityAccount(force = true)
+                            else authProfiles.refresh(forceLiveQuota = true)
+                        }
+                    },
+                    enabled = canRefresh,
+                ) {
+                    if (isRefreshing) {
                         val label = stringResource(R.string.auth_profiles_refresh)
                         androidx.compose.material3.CircularProgressIndicator(Modifier.size(20.dp).semantics { contentDescription = label },
                             strokeWidth = 2.dp)
                     } else Icon(painterResource(LucideR.drawable.lucide_ic_refresh_cw), stringResource(R.string.auth_profiles_refresh))
                 }
             }
-            if (page == SettingsPage.ACCOUNT && authProfiles.supportsManagement) {
+            if (page == SettingsPage.ACCOUNT && !antigravityAccount && authProfiles.supportsManagement) {
                 androidx.compose.material3.IconButton(onClick = { addOpen = true },
                     enabled = connected && !authProfiles.switching && authProfiles.busy == null && authProfiles.management != null) {
                     Icon(painterResource(LucideR.drawable.lucide_ic_plus), stringResource(R.string.auth_library_add))
@@ -266,7 +284,39 @@ private fun SettingsContent(
                     verticalArrangement = Arrangement.spacedBy(18.dp)) {
                     when (destination) {
                         SettingsPage.HOME -> {
-                            CurrentAccountCard(currentName, identity, verification, currentWeeklyQuota()?.remainingPercent?.takeUnless { authProfiles.verifyingIdentity }) { page = SettingsPage.ACCOUNT }
+                            val agyActive = agySnapshot?.takeIf { it.enabled }
+                            val agyGroupSummary = remember(agyActive) {
+                                agyActive?.groups?.mapNotNull { g ->
+                                    val w = g.weeklyBucket?.remainingPercent
+                                    val h = g.fiveHourBucket?.remainingPercent
+                                    val shortName = g.name.removeSuffix(" Models").removeSuffix(" models")
+                                    when {
+                                        w != null && h != null -> "$shortName $w% (5h $h%)"
+                                        w != null -> "$shortName $w%"
+                                        else -> null
+                                    }
+                                }?.joinToString(" · ")?.takeIf { it.isNotEmpty() }
+                            }
+                            CurrentAccountCard(
+                                name = currentName,
+                                identity = identity,
+                                verification = verification,
+                                weekly = currentWeeklyQuota()?.remainingPercent?.takeUnless { authProfiles.verifyingIdentity },
+                                agyEnabled = agyActive != null,
+                                agyWeekly = agyActive?.weeklyBucketForModel(null)?.remainingPercent,
+                                agyTierLabel = agyActive?.subscriptionLabel,
+                                agyEmail = agyActive?.identityLabel,
+                                agyGroupSummary = agyGroupSummary,
+                                openCodex = {
+                                    antigravityAccount = false
+                                    page = SettingsPage.ACCOUNT
+                                },
+                                openAntigravity = {
+                                    antigravityAccount = true
+                                    currentDetailId = null
+                                    page = SettingsPage.ACCOUNT
+                                },
+                            )
                             SettingsDestinationGroup(stringResource(R.string.settings_group_application)) {
                                 SettingsUpdateEntry(versionName) { updateOpen = true }
                                 SettingsDestination(LucideR.drawable.lucide_ic_info, stringResource(R.string.settings_app_hub),
@@ -362,6 +412,16 @@ private fun SettingsContent(
                             SettingsGroup { SettingsRelayHealthSection(AppContainer.relayHealthClient, localRelayHostOverride) }
                         }
                         SettingsPage.ACCOUNT -> {
+                            AccountProviderSegmentedBar(
+                                antigravitySelected = antigravityAccount,
+                                onSelectAntigravity = { selected ->
+                                    antigravityAccount = selected
+                                    if (selected) currentDetailId = null
+                                },
+                            )
+                            if (antigravityAccount) {
+                                androidx.compose.runtime.key(deviceId) { AntigravityAccountSection(repository, connected) }
+                            } else {
                             androidx.compose.runtime.key(deviceId) {
                                 AuthProfilesSection(authProfiles, files, connected, authScope, addOpen, { addOpen = false },
                                     currentFiles, currentName, identity, verification,
@@ -446,6 +506,7 @@ private fun SettingsContent(
                                     }
                                 }
                                 selectedFile?.let { file -> AuthMaintenanceFailure(authProfiles.management?.entries?.firstOrNull { it.profile.id == file.id }) }
+                            }
                             }
                         }
                         SettingsPage.COMPONENTS -> {

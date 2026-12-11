@@ -34,21 +34,57 @@ class InteractivePageReferenceTest {
         assertNull(InteractivePageReference.parse("visualize {\"path\":42}"))
     }
 
-    @Test fun blocksDeviceFilesBridgeEndpointsAndLookalikeCdns() {
-        for (url in listOf("file:///data/data/secrets", "content://secret", "http://cdn.jsdelivr.net/lib.js", "https://cdn.jsdelivr.net.attacker.test/a.js", "https://cdn.jsdelivr.net@attacker.test/a.js", "https://127.0.0.1:10004/auth", "https://persistent.oaistatic.com/other/script.js")) {
+    @Test fun allowsStandardWebResourcesWhileBlockingDeviceFilesAndLoopback() {
+        for (url in listOf(
+            "file:///data/data/secrets",
+            "content://secret",
+            "https://127.0.0.1:10004/auth",
+            "http://localhost:8080/api",
+            "https://[::1]/secret",
+            "https://0.0.0.0/internal",
+            "https://${InteractivePagePolicy.HOST}/other",
+        )) {
             assertFalse(InteractivePagePolicy.allowedResource(url), url)
         }
-        assertTrue(InteractivePagePolicy.allowedResource("https://cdn.jsdelivr.net/npm/example@1/a.js"))
-        assertTrue(InteractivePagePolicy.allowedResource("data:image/png;base64,AA=="))
+        for (url in listOf(
+            "https://cdn.jsdelivr.net/npm/example@1/a.js",
+            "https://cdn.tailwindcss.com",
+            "https://example.com/assets/chart.png",
+            "http://example.com/lib.js",
+            "data:image/png;base64,AA==",
+            "blob:https://remodex-preview.invalid/1234",
+        )) {
+            assertTrue(InteractivePagePolicy.allowedResource(url), url)
+        }
     }
 
-    @Test fun wrapperPreservesInteractiveScriptAndRestrictsHostAccess() {
+    @Test fun resolvesWorkspaceRelativeAssetsWithoutTraversal() {
+        assertEquals(
+            "/projects/demo/assets/app.js",
+            InteractivePagePolicy.resolveWorkspaceRelativePath(
+                "https://${InteractivePagePolicy.HOST}/assets/app.js?v=1",
+                "/projects/demo/index.html",
+            ),
+        )
+        assertNull(
+            InteractivePagePolicy.resolveWorkspaceRelativePath(
+                "https://${InteractivePagePolicy.HOST}/../secret.txt",
+                "/projects/demo/index.html",
+            ),
+        )
+        assertEquals("application/javascript", InteractivePagePolicy.mimeTypeForPath("/projects/demo/app.js"))
+        assertEquals("text/css", InteractivePagePolicy.mimeTypeForPath("/projects/demo/style.css"))
+    }
+
+    @Test fun wrapperWrapsFragmentsAndPreservesCompleteHtmlVerbatim() {
         val fragment = "<button onclick=\"this.textContent='clicked'\">Click</button>"
-        val html = InteractivePagePolicy.document(fragment)
-        assertTrue(html.contains(fragment))
-        assertTrue(html.contains("<meta charset=\"UTF-8\">"))
-        assertTrue(html.indexOf("Content-Security-Policy") < html.indexOf(fragment))
-        for (policy in listOf("connect-src 'none'", "frame-src 'none'", "form-action 'none'", "base-uri 'none'")) assertTrue(html.contains(policy))
-        assertFalse(html.contains("addJavascriptInterface"))
+        val wrapped = InteractivePagePolicy.document(fragment)
+        assertTrue(wrapped.contains(fragment))
+        assertTrue(wrapped.contains("<meta charset=\"UTF-8\">"))
+        assertFalse(wrapped.contains("Content-Security-Policy"))
+        assertFalse(wrapped.contains("addJavascriptInterface"))
+
+        val fullDoc = "<!DOCTYPE html><html><head><title>Demo</title></head><body><h1>Hi</h1></body></html>"
+        assertEquals(fullDoc, InteractivePagePolicy.document(fullDoc))
     }
 }

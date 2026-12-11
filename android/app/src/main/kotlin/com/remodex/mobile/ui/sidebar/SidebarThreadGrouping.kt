@@ -201,7 +201,7 @@ object SidebarThreadGrouping {
     private fun projectGroupId(thread: CodexThread): String = "project:${thread.projectKey}"
 }
 
-/** Server shortcuts keep their order. Show local activity as a separately labelled fallback. */
+/** All providers share server-backed pin, visit and running state. */
 internal fun sidebarHomeGroups(
     live: List<CodexThread>,
     pinnedIds: List<String>,
@@ -214,14 +214,20 @@ internal fun sidebarHomeGroups(
     val displayed = workingIds + pinnedIds
     val recent = recentIds.distinct().mapNotNull(byId::get)
     val useActivity = recent.isEmpty()
-    val history = if (useActivity) SidebarThreadGrouping.sortThreadsByRecentActivity(live) else recent
+    val history = if (useActivity) {
+        SidebarThreadGrouping.sortThreadsByRecentActivity(live).filterNot { it.id in displayed }
+    } else recent.filterNot { it.id in displayed }
+    // Preserve OpenCode's existing activity fallback until it supplies visit records.
+    val updated = if (useActivity) emptyList() else SidebarThreadGrouping.sortThreadsByRecentActivity(
+        live.filter { it.id.startsWith("opencode:") && it.id !in displayed && it.id !in recentIds },
+    )
     return buildList {
         fun section(kind: SidebarThreadGroupKind, rows: List<CodexThread>) {
             if (rows.isNotEmpty()) add(SidebarThreadGroup("home/${kind.name}", "", kind, Instant.EPOCH, null, rows))
         }
         section(SidebarThreadGroupKind.Working, running)
         section(SidebarThreadGroupKind.Pinned, pinned)
-        section(if (useActivity) SidebarThreadGroupKind.Updated else SidebarThreadGroupKind.Recent,
-            history.filterNot { it.id in displayed })
+        section(if (useActivity) SidebarThreadGroupKind.Updated else SidebarThreadGroupKind.Recent, history)
+        section(SidebarThreadGroupKind.Updated, updated)
     }
 }

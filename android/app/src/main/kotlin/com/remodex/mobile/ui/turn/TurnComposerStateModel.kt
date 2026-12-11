@@ -9,6 +9,7 @@ package com.remodex.mobile.ui.turn
 internal data class TurnComposerModel(
     val enabled: Boolean = true,
     val allowOfflineQueue: Boolean = false,
+    val allowRunningQueue: Boolean = true,
     val sending: Boolean = false,
     val draftText: String = "",
     val readyAttachmentCount: Int = 0,
@@ -47,6 +48,7 @@ internal data class TurnComposerDerived(
 
                 val canSend =
                     (enabled || allowOfflineQueue) &&
+                        (!threadRunning || allowRunningQueue) &&
                         !sending &&
                         hasRenderablePayload &&
                         !hasBlockingAttachments

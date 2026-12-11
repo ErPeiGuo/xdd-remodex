@@ -23,32 +23,83 @@ internal data class InteractivePageReference(val path: String, val title: String
     }
 }
 
-/** Static libraries only. No bridge endpoints, local device files, or host actions. */
+/**
+ * Lightweight browser preview policy: allow normal web/CDN resources, inline scripts, styles,
+ * data/blob URIs, and workspace-relative assets while still blocking Android device files and
+ * loopback host endpoints.
+ */
 internal object InteractivePagePolicy {
-    const val URL = "https://remodex-preview.invalid/page"
-    private val hosts = setOf("cdnjs.cloudflare.com", "esm.sh", "cdn.jsdelivr.net", "unpkg.com",
-        "fonts.googleapis.com", "fonts.gstatic.com", "fonts.bunny.net")
+    const val HOST = "remodex-preview.invalid"
+    const val BASE_URL = "https://$HOST/"
+    const val URL = "https://$HOST/page"
+
+    private val completeDocumentMarker = Regex("""^\s*(?:<!doctype\s+html\b|<html\b)""", RegexOption.IGNORE_CASE)
+
     fun allowedResource(raw: String): Boolean {
         val uri = try { URI(raw) } catch (_: java.net.URISyntaxException) { return false }
-        if (uri.scheme == "data") return true
-        return uri.scheme == "https" && uri.userInfo == null && uri.port in setOf(-1, 443) &&
-            (uri.host in hosts || (uri.host == "persistent.oaistatic.com" && uri.path.startsWith("/plugins/visualize/")))
+        val scheme = uri.scheme?.lowercase() ?: return false
+        if (scheme == "data" || scheme == "blob") return true
+        if (scheme != "https" && scheme != "http") return false
+        val host = uri.host?.lowercase()?.trimEnd('.')?.takeIf { it.isNotEmpty() } ?: return false
+        if (host == HOST || isLoopbackOrUnspecifiedHost(host)) return false
+        return true
     }
 
-    val contentSecurityPolicy: String = run {
-        val cdns = hosts.joinToString(" ") { "https://$it" } + " https://persistent.oaistatic.com/plugins/visualize/"
-        "default-src 'none'; script-src 'unsafe-inline' $cdns; style-src 'unsafe-inline' $cdns; img-src data: blob: $cdns; font-src data: $cdns; media-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
+    fun resolveWorkspaceRelativePath(requestUrl: String, baseDocumentPath: String?): String? {
+        val docPath = baseDocumentPath?.takeIf { it.startsWith("/") } ?: return null
+        val uri = try { URI(requestUrl) } catch (_: java.net.URISyntaxException) { return null }
+        if (!uri.scheme.equals("https", ignoreCase = true) || !uri.host.equals(HOST, ignoreCase = true)) return null
+        val rawPath = uri.path?.takeIf { it.isNotEmpty() && it != "/page" } ?: return null
+        val segments = rawPath.split('/').filter { it.isNotEmpty() }
+        if (segments.isEmpty() || segments.any { it == ".." || it == "." || it.any { c -> c.code < 32 } }) return null
+        val parentDir = docPath.substringBeforeLast('/', "").ifEmpty { "/" }
+        val normalizedParent = if (parentDir == "/") "" else parentDir.trimEnd('/')
+        return "$normalizedParent/${segments.joinToString("/")}"
+    }
+
+    fun mimeTypeForPath(path: String): String = when (path.substringAfterLast('.', "").lowercase()) {
+        "html", "htm" -> "text/html"
+        "css" -> "text/css"
+        "js", "mjs", "cjs" -> "application/javascript"
+        "json", "map" -> "application/json"
+        "svg" -> "image/svg+xml"
+        "png" -> "image/png"
+        "jpg", "jpeg" -> "image/jpeg"
+        "gif" -> "image/gif"
+        "webp" -> "image/webp"
+        "ico" -> "image/x-icon"
+        "woff" -> "font/woff"
+        "woff2" -> "font/woff2"
+        "ttf" -> "font/ttf"
+        "otf" -> "font/otf"
+        "wasm" -> "application/wasm"
+        "mp4" -> "video/mp4"
+        "webm" -> "video/webm"
+        "mp3" -> "audio/mpeg"
+        "wav" -> "audio/wav"
+        "txt", "md", "csv" -> "text/plain"
+        "xml" -> "application/xml"
+        else -> "application/octet-stream"
+    }
+
+    private fun isLoopbackOrUnspecifiedHost(host: String): Boolean {
+        val unwrapped = host.removePrefix("[").removeSuffix("]")
+        return unwrapped == "localhost" ||
+            unwrapped.endsWith(".localhost") ||
+            unwrapped == "::1" ||
+            unwrapped == "0:0:0:0:0:0:0:1" ||
+            unwrapped == "::" ||
+            unwrapped == "0.0.0.0" ||
+            unwrapped.startsWith("127.")
     }
 
     fun document(fragment: String): String {
-        // Policy precedes user HTML and cannot be relaxed by a later meta tag.
+        // Preserve complete HTML documents verbatim so author styles, scripts, and layout stay intact.
+        if (completeDocumentMarker.containsMatchIn(fragment)) return fragment
         return """<!doctype html><html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-            <meta http-equiv="Content-Security-Policy" content="$contentSecurityPolicy">
             <style>:root{color-scheme:light;--background:#fff;--foreground:#202124;--card:#fff;--card-foreground:#202124;--primary:#215ea6;--primary-foreground:#fff;--secondary:#eef1f5;--secondary-foreground:#202124;--muted:#f3f4f6;--muted-foreground:#626873;--accent:#e9f0fb;--accent-foreground:#202124;--border:#dedfe3;--input:#dedfe3;--ring:#215ea6;--radius:12px;--font-sans:system-ui,sans-serif;--font-mono:monospace;--viz-series-1:#477dbb;--viz-series-2:#bb7750;--viz-series-3:#5e997d;--viz-series-4:#947bc3;--viz-series-5:#b79a49;--viz-series-6:#b56b87}*{box-sizing:border-box}body{margin:0;padding:16px;font:15px/1.5 system-ui,sans-serif;background:var(--background);color:var(--foreground)}button,input,select,textarea{font:inherit}button{cursor:pointer}img,svg,canvas{max-width:100%}.muted{color:var(--muted-foreground)}.card{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:16px}</style>
             <script>window.openai={widgetState:null,setWidgetState:function(s){this.widgetState=s;}};</script>
             </head><body>""".trimIndent() + fragment + """
-            <script id="remodex-preview-icons" async src="https://unpkg.com/lucide@1.17.0/dist/umd/lucide.js"></script>
-            <script>document.getElementById('remodex-preview-icons').addEventListener('load',function(){globalThis.lucide?.createIcons({attrs:{width:16,height:16}});},{once:true});</script>
             </body></html>""".trimIndent()
     }
 }

@@ -141,9 +141,14 @@ function replaceTitle(state, params) {
   );
 }
 
+function isAntigravityThreadId(threadId) {
+  return typeof threadId === "string" && threadId.startsWith("antigravity:");
+}
+
 function replaceAppServerRuntime(state, status) {
   const nextRuntime = normalizeRuntime(status);
   if (nextRuntime === "active"
+      && !isAntigravityThreadId(state.threadId)
       && hasKnownTerminalWork(state)
       && !hasRunningWork(state)) {
     return false;
@@ -156,6 +161,7 @@ function replaceAppServerRuntime(state, status) {
   state.freshness = "current";
   if (nextRuntime === "active" && !hasRunningWork(state)) {
     state.runningWithoutTurnId = true;
+    state.settledTurnlessWork = false;
     return true;
   }
   return changed;
@@ -165,7 +171,13 @@ function reduceTurnStarted(state, params) {
   const turn = params.turn && typeof params.turn === "object" ? params.turn : {};
   const turnId = turnIdentity(params, turn);
   if (turnId && state.terminalTurnIds.has(turnId)) {
-    return false;
+    if (!isAntigravityThreadId(state.threadId)) {
+      return false;
+    }
+    // AGY reactive wakeups (<SYSTEM_MESSAGE>) continue executing under the same
+    // lastUserInputStepIndex-derived turnId if the turn had momentarily transitioned idle.
+    state.terminalTurnIds.delete(turnId);
+    state.settledTurnlessWork = false;
   }
 
   let changed = false;

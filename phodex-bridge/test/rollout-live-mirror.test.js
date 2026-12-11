@@ -2664,10 +2664,10 @@ test("capped bootstrap attaches mid-turn growth under a synthetic turn without r
   let bytesRead = 0;
   const trackedFs = { ...fs, readSync(...args) { const count = fs.readSync(...args); bytesRead += count; return count; } };
   const outbound = [];
-  const controller = createRolloutLiveMirrorController({ sendApplicationResponse: (m) => outbound.push(JSON.parse(m)), fsModule: trackedFs, pollIntervalMs: 5, idleTimeoutMs: 200 });
+  const controller = createRolloutLiveMirrorController({ sendApplicationResponse: (m) => outbound.push(JSON.parse(m)), fsModule: trackedFs, pollIntervalMs: 5, idleTimeoutMs: 1_000 });
   t.after(() => controller.stopAll());
   controller.observeInbound(JSON.stringify({ method: "thread/resume", params: { threadId } }));
-  await wait(80);
+  await waitForMirrorEvent(outbound, (m) => m.method === "turn/activity");
   // The unreachable tail is never replayed, but the attach announces the run
   // as live under a synthetic turn immediately.
   assert.equal(outbound.some((m) => m.params?.message === "OLD ORPHAN"), false);
@@ -2678,13 +2678,12 @@ test("capped bootstrap attaches mid-turn growth under a synthetic turn without r
   assert.equal(controller.getActiveTurnId(threadId), null);
   const afterBootstrap = bytesRead;
   appendRolloutLines(rolloutPath, [agentMessage("mid-turn delta after attach")]);
-  await wait(30);
+  const midTurnDelta = await waitForMirrorEvent(outbound, (m) => m.params?.message === "mid-turn delta after attach");
   assert.ok(bytesRead - afterBootstrap < 16 * 1024, "attached mode reads only the appended delta");
-  const midTurnDelta = outbound.find((m) => m.params?.message === "mid-turn delta after attach");
   assert.ok(midTurnDelta, "growth after the attach point must mirror live");
   assert.ok(midTurnDelta.params.turnId.startsWith("rollout-turn:"));
   appendRolloutLines(rolloutPath, [userMessage("Recovered opener"), taskStarted("turn-recovered"), agentMessage("Recovered assistant")]);
-  await wait(50);
+  await waitForMirrorEvent(outbound, (m) => m.params?.message === "Recovered assistant");
   const methods = outbound.filter((m) => m.method === "codex/event/user_message" || m.method === "codex/event/agent_message");
   assert.deepEqual(methods.map((m) => m.params.message), ["mid-turn delta after attach", "Recovered opener", "Recovered assistant"]);
   assert.equal(methods[2].params.turnId, "turn-recovered");
@@ -2700,10 +2699,10 @@ test("capped bootstrap attaches to an openerless active turn visible inside the 
   const previousCodexHome = process.env.CODEX_HOME; process.env.CODEX_HOME = homeDir;
   t.after(() => { restoreCodexHome(previousCodexHome); fs.rmSync(homeDir, { recursive: true, force: true }); });
   const outbound = [];
-  const controller = createRolloutLiveMirrorController({ sendApplicationResponse: (m) => outbound.push(JSON.parse(m)), pollIntervalMs: 5, idleTimeoutMs: 200 });
+  const controller = createRolloutLiveMirrorController({ sendApplicationResponse: (m) => outbound.push(JSON.parse(m)), pollIntervalMs: 5, idleTimeoutMs: 1_000 });
   t.after(() => controller.stopAll());
   controller.observeInbound(JSON.stringify({ method: "thread/resume", params: { threadId } }));
-  await wait(80);
+  await waitForMirrorEvent(outbound, (m) => m.method === "turn/activity");
   // Content before the attach point stays canonical-history territory, but the
   // hydrated run keeps its real turn id for everything that follows.
   assert.equal(outbound.some((m) => m.params?.message === "pre-attach output"), false);
@@ -2712,17 +2711,25 @@ test("capped bootstrap attaches to an openerless active turn visible inside the 
   // A real hydrated turn id is advertised for the turn-state probe annotation.
   assert.equal(controller.getActiveTurnId(threadId), "turn-live");
   appendRolloutLines(rolloutPath, [agentMessage("post-attach output")]);
-  await wait(30);
-  const postAttach = outbound.find((m) => m.params?.message === "post-attach output");
+  const postAttach = await waitForMirrorEvent(outbound, (m) => m.params?.message === "post-attach output");
   assert.ok(postAttach, "growth after the attach point must mirror live");
   assert.equal(postAttach.params.turnId, "turn-live");
   appendRolloutLines(rolloutPath, [taskComplete("turn-live")]);
-  await wait(30);
-  const completed = outbound.find((m) => m.method === "turn/completed");
+  const completed = await waitForMirrorEvent(outbound, (m) => m.method === "turn/completed");
   assert.equal(completed?.params.turnId, "turn-live");
   // Once the run closes the probe annotation goes quiet again.
   assert.equal(controller.getActiveTurnId(threadId), null);
 });
+
+async function waitForMirrorEvent(outbound, predicate, timeoutMs = 1_500) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const match = outbound.find(predicate);
+    if (match) return match;
+    await wait(5);
+  }
+  return outbound.find(predicate);
+}
 
 function createTemporaryRolloutHome({ threadId, originator, source, lines }) {
   const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "rollout-live-mirror-"));

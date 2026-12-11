@@ -312,6 +312,47 @@ test("a new Desktop turn does not inherit an older turn's activity label", () =>
   assert.equal(entry.latestItem, undefined);
 });
 
+test("AGY threads can reactivate under the same turnId after reactive wakeup while Codex keeps stale-turn protection", () => {
+  const projector = createThreadActivityProjector();
+  observeThread(projector, "antigravity:desktop:wake-1", "/repo", "Wake");
+  observe(projector, "turn/started", {
+    threadId: "antigravity:desktop:wake-1",
+    turn: { id: "antigravity:desktop:wake-1:step:10", status: "inProgress" },
+  });
+  observe(projector, "turn/completed", {
+    threadId: "antigravity:desktop:wake-1",
+    turn: { id: "antigravity:desktop:wake-1:step:10", status: "completed" },
+  });
+
+  // Reactivation via thread/status/changed while idle works for AGY even after terminal work.
+  const viaStatus = observe(projector, "thread/status/changed", {
+    threadId: "antigravity:desktop:wake-1",
+    status: { type: "active", activeFlags: [] },
+  });
+  assert.ok(viaStatus);
+  assert.equal(viaStatus.entry.runtime, "active");
+
+  observe(projector, "turn/completed", {
+    threadId: "antigravity:desktop:wake-1",
+    turn: { id: "antigravity:desktop:wake-1:step:10", status: "completed" },
+  });
+
+  // Reactivation via turn/started with the same baseOffset turnId also works for AGY.
+  const reactivated = observe(projector, "turn/started", {
+    threadId: "antigravity:desktop:wake-1",
+    turn: { id: "antigravity:desktop:wake-1:step:10", status: "inProgress" },
+  });
+  assert.ok(reactivated);
+  assert.equal(reactivated.entry.runtime, "active");
+  assert.deepEqual(reactivated.entry.activeTurnIds, ["antigravity:desktop:wake-1:step:10"]);
+
+  // Non-AGY Codex threads continue rejecting late reuse of a terminal turnId.
+  observeThread(projector, "codex-1", "/repo", "Codex");
+  observe(projector, "turn/started", { threadId: "codex-1", turn: { id: "turn-done", status: "inProgress" } });
+  observe(projector, "turn/completed", { threadId: "codex-1", turn: { id: "turn-done", status: "completed" } });
+  assert.equal(observe(projector, "turn/started", { threadId: "codex-1", turn: { id: "turn-done", status: "inProgress" } }), null);
+});
+
 function observeThread(projector, threadId, cwd, name) {
   return observe(projector, "thread/started", {
     thread: {

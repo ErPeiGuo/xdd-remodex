@@ -98,6 +98,16 @@ test("mixed thread list keeps Codex pagination and stable OpenCode identity", ()
   assert.equal(merged.result.data[0].runtimeProvider, "opencode");
 });
 
+test("Codex section pages preserve membership, position order and cursor without injecting providers", () => {
+  const response = JSON.stringify({id: 'pinned', result: {data: [
+    {id: 'pinned-first', updatedAt: 10}, {id: 'pinned-second', updatedAt: 100},
+  ], nextCursor: 'section-page-2'}});
+  const other = [{id: 'antigravity:desktop:one', updatedAt: 200}, {id: 'opencode:one', updatedAt: 300}];
+  for (const sectionId of ['01984de2-8f74-7c91-a3b2-5c5e937cf318', 'custom-section']) {
+    assert.equal(mergeOpenCodeThreadsIntoListResponse(response, other, {sectionId, limit: 40}), response);
+  }
+});
+
 test("mixed thread list keeps each page bounded and pages OpenCode after Codex", () => {
   const openCode = [4, 3, 2, 1].map((number) => ({
     id: `opencode:ses_${number}`, runtimeProvider: "opencode", updatedAt: number,
@@ -4188,4 +4198,18 @@ test("fetchAdaptiveThreadTurnsListForRelay keeps thread context while sizing nat
   assert.equal(sanitizeContexts.every(({ requestContext }) => (
     requestContext.threadId === "thread-sizing-context" && requestContext.skipJsonlArtifactAugmentation === true
   )), true);
+});
+
+test('shared pins retain native position order, filter membership and bind mixed cursors to their section', () => {
+  const sectionId='01984de2-8f74-7c91-a3b2-5c5e937cf318';
+  const agy=[{id:'antigravity:unvisited',updatedAt:999},
+    {id:'antigravity:second',sectionId,sectionPosition:2,updatedAt:999},
+    {id:'antigravity:first',sectionId,sectionPosition:1,updatedAt:1}];
+  const first=JSON.parse(mergeOpenCodeThreadsIntoListResponse(JSON.stringify({id:1,result:{data:[{id:'codex-pin'}],nextCursor:null}}),agy,{sectionId,includeRuntimeSection:true,limit:2}));
+  assert.deepEqual(first.result.data.map(r=>r.id),['codex-pin','antigravity:first']);
+  const cursor=decodeOpenCodeThreadListCursor(first.result.nextCursor);
+  assert.equal(cursor.sectionId,sectionId);
+  const next=JSON.parse(mergeOpenCodeThreadsIntoListResponse(JSON.stringify({id:2,result:{data:[],nextCursor:null}}),agy,{sectionId,includeRuntimeSection:true,limit:2,openCodeOffset:cursor.openCodeOffset}));
+  assert.deepEqual(next.result.data.map(r=>r.id),['antigravity:second']);
+  assert.equal(next.result.nextCursor,null);
 });

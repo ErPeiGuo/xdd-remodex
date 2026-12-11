@@ -122,12 +122,17 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.first
 import com.remodex.mobile.core.model.hasConversationContent
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import androidx.compose.material3.rememberModalBottomSheetState
 
 private const val TIMELINE_INITIAL_RENDER_TAIL = 48
+private const val ANTIGRAVITY_INITIAL_RENDER_TAIL = 120
+
+private fun initialTimelineRenderTail(threadId: String): Int =
+    if (threadId.startsWith("antigravity:")) ANTIGRAVITY_INITIAL_RENDER_TAIL else TIMELINE_INITIAL_RENDER_TAIL
 private const val STARTUP_TRACE_TAG = "RemodexStartup"
 private const val BETA_LONG_THREAD_MESSAGE_THRESHOLD = 18
 private const val BETA_LONG_THREAD_SCROLL_DISTANCE_ITEMS = 6
@@ -181,6 +186,7 @@ fun TurnConversationPane(
     val ready by repository.isSessionReady.collectAsStateWithLifecycle()
     val availableModels by repository.availableModels.collectAsStateWithLifecycle()
     val isLoadingModels by repository.isLoadingModels.collectAsStateWithLifecycle()
+    val modelCatalogError by repository.modelsErrorMessage.collectAsStateWithLifecycle()
     val selectedModelId by repository.selectedModelId.collectAsStateWithLifecycle()
     val selectedReasoningEffort by repository.selectedReasoningEffort.collectAsStateWithLifecycle()
     val selectedAccessMode by repository.selectedAccessMode.collectAsStateWithLifecycle()
@@ -562,7 +568,7 @@ fun TurnConversationPane(
     }
 
     LaunchedEffect(threadId, ready, connectionState) {
-        if (ready && connectionState is ConnectionState.Connected && repository.contextWindowUsageByThread.value[threadId] == null) {
+        if (!threadId.startsWith("antigravity:") && ready && connectionState is ConnectionState.Connected && repository.contextWindowUsageByThread.value[threadId] == null) {
             repository.refreshContextWindowUsage(threadId)
         }
     }
@@ -680,7 +686,7 @@ fun TurnConversationPane(
         remember(messages, threadChangeSets) {
             assistantUndoChangeSetsByMessageId(messages = messages, changeSets = threadChangeSets)
         }
-    var shouldAutoFollowBottom by rememberSaveable(threadId) { mutableStateOf(true) }
+    var shouldAutoFollowBottom by remember(threadId) { mutableStateOf(true) }
     val historyReaderId = remember(threadId) { java.util.UUID.randomUUID().toString() }
     LaunchedEffect(repository, threadId, historyReaderId) {
         try {
@@ -693,9 +699,11 @@ fun TurnConversationPane(
             }
         }
     }
+    val initialRenderTail = initialTimelineRenderTail(threadId)
     var readingEarlier by remember(threadId) { mutableStateOf(false) }
-    var visibleTailCount by rememberSaveable(threadId) { mutableIntStateOf(TIMELINE_INITIAL_RENDER_TAIL) }
-    var firstRenderedMessageId by rememberSaveable(threadId) { mutableStateOf<String?>(null) }
+    var pulledHistoryAtTop by remember(threadId) { mutableStateOf(false) }
+    var visibleTailCount by remember(threadId) { mutableIntStateOf(initialRenderTail) }
+    var firstRenderedMessageId by remember(threadId) { mutableStateOf<String?>(null) }
     val visibleMessages = remember(messages, visibleTailCount, firstRenderedMessageId, shouldAutoFollowBottom) {
         messages.drop(timelineWindowStartIndex(messages, firstRenderedMessageId, visibleTailCount, shouldAutoFollowBottom))
     }
@@ -809,8 +817,27 @@ fun TurnConversationPane(
                 goalsSupported = goalsSupported,
             )
         }
-    val presentation = rememberTimelinePresentation(threadId, visibleMessages, isThreadRunning, activeTurnId, allMessages = messages)
+    val presentation = rememberTimelinePresentation(
+        threadId = threadId,
+        messages = visibleMessages,
+        running = isThreadRunning || compactBusy,
+        activeTurnId = activeTurnId,
+        allMessages = messages,
+        compacting = compactBusy,
+    )
     val historyRevision = historyPaginationState?.initialLoadRevision ?: 0L
+    LaunchedEffect(threadId, historyRevision) {
+        if (historyRevision > 0L) {
+            val currentRows = repository.messagesByThread.value[threadId].orEmpty()
+            val anchorMissing = firstRenderedMessageId != null && currentRows.none { it.id == firstRenderedMessageId }
+            if (anchorMissing) {
+                firstRenderedMessageId = null
+                visibleTailCount = initialRenderTail
+                pulledHistoryAtTop = false
+                shouldAutoFollowBottom = true
+            }
+        }
+    }
     val activityTimings = com.remodex.mobile.ui.agent.rememberActivityTimings(
         repository, currentTrustedMacDeviceId, threadId, ready, activeTurnId, presentation.messages, historyRevision,
     )
@@ -877,7 +904,7 @@ fun TurnConversationPane(
         presentation.messages.firstOrNull()?.id?.let { first -> messages.indexOfFirst { it.id == first }.coerceAtLeast(0) }
             ?: hiddenEarlierCount
     }
-    val listState = rememberLazyListState()
+    val listState = key(threadId) { rememberLazyListState() }
     val isTimelineDragged by listState.interactionSource.collectIsDraggedAsState()
     val followThresholdPx = with(LocalDensity.current) { 72.dp.toPx() }
     val latestMessageId = visibleMessages.lastOrNull()?.id
@@ -909,11 +936,16 @@ fun TurnConversationPane(
         displayedHiddenEarlierCount, hiddenEarlierCount, canLoadOlderRemoteHistory,
         isLoadingOlderHistory, olderHistoryError, ready,
         historyRevision = historyRevision,
-        onReadHistory = { shouldAutoFollowBottom = false },
+        pulledHistoryAtTop = pulledHistoryAtTop,
+        onReadHistory = {
+            shouldAutoFollowBottom = false
+            pulledHistoryAtTop = true
+        },
         onReveal = { firstId, count ->
             // A short initial page can be both at the top and bottom. Revealing history
             // must keep the reader's anchor instead of rearming latest-message follow.
             shouldAutoFollowBottom = false
+            pulledHistoryAtTop = true
             firstRenderedMessageId = firstId
             visibleTailCount = count
         },
@@ -921,9 +953,28 @@ fun TurnConversationPane(
     val timelineListItemOffset = if (historyLoading.showHeader) 1 else 0
     val readingOlderHistory by rememberUpdatedState(historyLoading.busy)
     val lastTimelineListIndex = presentation.lastListIndex(timelineListItemOffset)
-    LaunchedEffect(threadId, lastTimelineListIndex) {
-        if (lastTimelineListIndex >= 0 && lastAutoScrollThreadId != threadId) {
+    val canInitialScrollToBottom = shouldPerformInitialTimelineBottomScroll(
+        lastTimelineListIndex = lastTimelineListIndex,
+        hasTimelineItems = presentation.items.isNotEmpty(),
+        hasActivityRow = presentation.hasActivityRow,
+        historyReady = initialHistoryPhase == HistoryLoadingPhase.Ready,
+        seekingContent = seekingContent,
+    )
+    LaunchedEffect(threadId, canInitialScrollToBottom, lastTimelineListIndex) {
+        if (canInitialScrollToBottom && lastAutoScrollThreadId != threadId) {
             listState.scrollToItem(lastTimelineListIndex)
+            androidx.compose.runtime.withFrameNanos { }
+            val info = listState.layoutInfo
+            val last = info.visibleItemsInfo.lastOrNull()
+            val overflow = timelineBottomOverflow(
+                info.totalItemsCount, last?.index, last?.offset ?: 0, last?.size ?: 0,
+                info.viewportEndOffset, info.afterContentPadding,
+            )
+            if (overflow != null && overflow > 0) {
+                listState.scrollBy(overflow.toFloat())
+            }
+            shouldAutoFollowBottom = true
+            pulledHistoryAtTop = false
             lastAutoScrollThreadId = threadId
         }
     }
@@ -937,7 +988,7 @@ fun TurnConversationPane(
                     shouldAutoFollowBottom = false
                 } else if (awaitingUserScrollEnd && !isScrolling) {
                     awaitingUserScrollEnd = false
-                    shouldAutoFollowBottom = isAtBottom && !readingOlderHistory
+                    shouldAutoFollowBottom = isAtBottom && !readingOlderHistory && !pulledHistoryAtTop
                 }
             }
     }
@@ -1020,11 +1071,61 @@ fun TurnConversationPane(
                 viewportEnd = info.viewportEndOffset,
                 afterPadding = info.afterContentPadding,
             )
-        }.distinctUntilChanged().collect { target ->
-            when (target) {
-                is TimelineBottomScroll.ByPixels -> listState.scrollBy(target.pixels.toFloat())
-                is TimelineBottomScroll.ToItem -> listState.scrollToItem(target.index)
-                null -> Unit
+        }.distinctUntilChanged().conflate().collect { target ->
+            if (target == null) return@collect
+            if (!android.animation.ValueAnimator.areAnimatorsEnabled()) {
+                when (target) {
+                    is TimelineBottomScroll.ByPixels -> listState.scrollBy(target.pixels.toFloat())
+                    is TimelineBottomScroll.ToItem -> listState.scrollToItem(target.index)
+                }
+                return@collect
+            }
+            var previousFrameNanos = 0L
+            while (
+                shouldAutoFollowBottom &&
+                !readingEarlier &&
+                !isTimelineDragged &&
+                lastAutoScrollThreadId == threadId &&
+                listState.canScrollForward
+            ) {
+                val frameNanos = androidx.compose.runtime.withFrameNanos { it }
+                val dtNanos = if (previousFrameNanos == 0L) 16_666_667L else frameNanos - previousFrameNanos
+                previousFrameNanos = frameNanos
+                if (!shouldAutoFollowBottom || readingEarlier || isTimelineDragged || lastAutoScrollThreadId != threadId) {
+                    break
+                }
+                val info = listState.layoutInfo
+                val last = info.visibleItemsInfo.lastOrNull() ?: break
+                if (info.totalItemsCount <= 0) break
+                val lastIndex = info.totalItemsCount - 1
+                if (last.index < lastIndex) {
+                    val itemsBehind = lastIndex - last.index
+                    if (itemsBehind > 3) {
+                        listState.scrollToItem((lastIndex - 1).coerceAtLeast(0))
+                        continue
+                    }
+                    val visibleTailOverflow =
+                        (last.offset + last.size + info.afterContentPadding - info.viewportEndOffset).coerceAtLeast(0)
+                    val estimatedOverflow = visibleTailOverflow + itemsBehind * 220
+                    val step = computeDampedBottomScrollStep(estimatedOverflow, dtNanos)
+                    val consumed = listState.scrollBy(step)
+                    if (kotlin.math.abs(consumed) < 0.5f) {
+                        listState.scrollToItem(lastIndex)
+                    }
+                } else {
+                    val overflow = timelineBottomOverflow(
+                        info.totalItemsCount,
+                        last.index,
+                        last.offset,
+                        last.size,
+                        info.viewportEndOffset,
+                        info.afterContentPadding,
+                    ) ?: 0
+                    if (overflow <= 0) break
+                    val step = computeDampedBottomScrollStep(overflow, dtNanos)
+                    val consumed = listState.scrollBy(step)
+                    if (kotlin.math.abs(consumed) < 0.1f) break
+                }
             }
         }
     }
@@ -1054,8 +1155,10 @@ fun TurnConversationPane(
         )
     val runtimeControls =
         remember(
+            threadId,
             availableModels,
             isLoadingModels,
+            modelCatalogError,
             selectedModelId,
             selectedReasoningEffort,
             selectedAccessMode,
@@ -1068,8 +1171,10 @@ fun TurnConversationPane(
             reasoningEffortTitles,
         ) {
             buildRuntimeControlsState(
+                threadId = threadId,
                 models = availableModels,
                 isLoadingModels = isLoadingModels,
+                modelCatalogError = modelCatalogError,
                 selectedModelId = selectedModelId,
                 selectedReasoningEffort = selectedReasoningEffort,
                 selectedAccessMode = selectedAccessMode,
@@ -1123,7 +1228,7 @@ fun TurnConversationPane(
                     TurnComposerEvent.SetThreadRunning(isThreadRunning),
 
                 )
-                .fold(TurnComposerModel(allowOfflineQueue = canStageOffline)) { state, evt ->
+                .fold(TurnComposerModel(allowOfflineQueue = canStageOffline, allowRunningQueue = true)) { state, evt ->
                     TurnComposerReducer.reduce(state, evt)
                 }
         }
@@ -1185,7 +1290,7 @@ fun TurnConversationPane(
                     sending = false
                     if (e is CancellationException) throw e
                     Log.e("RemodexSend", "Message failed stage=enqueue-turn thread=$threadId request=$requestId attempt=$attempt", e)
-                    lastError = com.remodex.mobile.ui.turn.formatTurnSendError(e)
+                    lastError = com.remodex.mobile.ui.turn.formatTurnSendError(e, context)
                     retryFailedSend = FailedTurnSend(text, attachments, skillMentions, fileMentions, collaborationMode, requestId, attempt, composerText, files)
                 }
             }
@@ -1250,7 +1355,7 @@ fun TurnConversationPane(
                         retainMissingDraft(e, saved)
                         return@onFailure
                     }
-                    lastError = com.remodex.mobile.ui.turn.formatTurnSendError(e)
+                    lastError = com.remodex.mobile.ui.turn.formatTurnSendError(e, context)
                     retryFailedSend = FailedTurnSend(text, attachments, skillMentions, fileMentions, collaborationMode, requestId, attempt, composerText, files)
                 }
         }
@@ -1264,7 +1369,7 @@ fun TurnConversationPane(
                     turnId = activeTurnId,
                 )
             }.onFailure { e ->
-                lastError = com.remodex.mobile.ui.turn.formatTurnSendError(e)
+                lastError = com.remodex.mobile.ui.turn.formatTurnSendError(e, context)
             }
         }
     }
@@ -1285,12 +1390,18 @@ fun TurnConversationPane(
             private var distance = 0f
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
                 if (source == NestedScrollSource.UserInput && available.y != 0f) {
-                    readingEarlier = available.y > 0f && listState.canScrollBackward
+                    if (available.y > 0f) {
+                        readingEarlier = listState.canScrollBackward
+                        pulledHistoryAtTop = true
+                        shouldAutoFollowBottom = false
+                    } else {
+                        readingEarlier = false
+                        pulledHistoryAtTop = false
+                    }
                     if (available.y < 0f && compactComposer &&
                         listState.layoutInfo.visibleItemsInfo.lastOrNull()?.key == PREDICTION_FOOTER_KEY) {
                         compactComposer = false
                     }
-                    if (readingEarlier && listState.canScrollBackward) shouldAutoFollowBottom = false
                 }
                 return Offset.Zero
             }
@@ -1314,7 +1425,10 @@ fun TurnConversationPane(
     }
     LaunchedEffect(threadId, compactComposer) {
         if (compactComposer) {
-            snapshotFlow { !readingEarlier && !listState.canScrollForward && !listState.isScrollInProgress }.first { it }
+            snapshotFlow {
+                !readingEarlier && !readingOlderHistory && !pulledHistoryAtTop &&
+                    !listState.canScrollForward && !listState.isScrollInProgress
+            }.first { it }
             shouldAutoFollowBottom = true
             compactComposer = false
         }
@@ -1325,14 +1439,15 @@ fun TurnConversationPane(
     val canFillPrediction = !editingSentMessage && !sentEditor.busy && ready && !sending && !hasComposerDraftContent &&
         !composerLocks.textInputLocked && draft.isEmpty() && loadedDraftKey == predictionThreadKey
     val dismissedPredictions = remember(context) { context.getSharedPreferences("composer_prediction_dismissals", android.content.Context.MODE_PRIVATE) }
-    var predictionDismissed by remember(predictionThreadKey, prediction?.sourceTurnId) {
-        mutableStateOf(prediction != null && dismissedPredictions.getString(predictionThreadKey, null) == prediction.sourceTurnId)
+    val predictionToken = prediction?.let { "${it.sourceTurnId}|${it.text.hashCode()}" }
+    var predictionDismissed by remember(predictionThreadKey, predictionToken) {
+        mutableStateOf(predictionToken != null && dismissedPredictions.getString(predictionThreadKey, null) == predictionToken)
     }
-    var predictionDetailsOpen by remember(predictionThreadKey, prediction?.sourceTurnId) { mutableStateOf(false) }
+    var predictionDetailsOpen by remember(predictionThreadKey, predictionToken) { mutableStateOf(false) }
     fun dismissPredictionPreview() {
-        if (prediction != null && !predictionDismissed) {
+        if (predictionToken != null && !predictionDismissed) {
             predictionDismissed = true
-            dismissedPredictions.edit().putString(predictionThreadKey, prediction.sourceTurnId).apply()
+            dismissedPredictions.edit().putString(predictionThreadKey, predictionToken).apply()
         }
     }
     val openPrediction = { predictionDetailsOpen = true }
@@ -1354,7 +1469,7 @@ fun TurnConversationPane(
         !predictionDismissed && conversationVisible && LocalConversationVisible.current &&
         lifecycle.isAtLeast(Lifecycle.State.RESUMED) && presentation.messages.isNotEmpty() && lastAutoScrollThreadId == threadId
     // Animate a new arrival at rest just once. While reading, reveal the footer using list scrolling alone.
-    val predictionArrival = if (showPrediction) remember(predictionThreadKey, prediction?.sourceTurnId) {
+    val predictionArrival = if (showPrediction) remember(predictionThreadKey, predictionToken) {
         MutableTransitionState(readingEarlier || listState.isScrollInProgress || listState.canScrollForward).apply { targetState = true }
     } else null
     val footerInView by remember(listState) {
@@ -1368,7 +1483,7 @@ fun TurnConversationPane(
                     MessageList(
                         presentation = presentation,
                         activityTimings = activityTimings,
-                        editableMessageId = if (!isThreadRunning && !sending && !sentEditor.busy && ready) remember(messages) { latestEditableMessage(messages)?.id } else null,
+                        editableMessageId = if (!threadId.startsWith("antigravity:") && !isThreadRunning && !sending && !sentEditor.busy && ready) remember(messages) { latestEditableMessage(messages)?.id } else null,
                         onEditMessage = { message ->
                             if (!isThreadRunning && !sending && !sentEditor.busy) {
                                 if (sentEditJson == null) saveSentEdit(SentMessageEditDraft(threadId, requireNotNull(message.turnId), message.itemId))
@@ -1411,6 +1526,10 @@ fun TurnConversationPane(
                         isAssistantTurnActive = isThreadRunning,
                         activeTurnId = activeTurnId,
                         hiddenEarlierCount = displayedHiddenEarlierCount,
+                        showHistoryHeader = historyLoading.showHeader,
+                        reachedHistoryStart = historyLoading.reachedStart,
+                        threadId = threadId,
+                        liveMotionReady = lastAutoScrollThreadId == threadId && !isLoadingOlderHistory && !historyLoading.busy,
                         canLoadEarlierMessages = ready || hiddenEarlierCount > 0,
                         isLoadingOlderHistory = isLoadingOlderHistory || historyLoading.busy,
                         olderHistoryError = olderHistoryError ?: historyLoading.error,
@@ -1421,7 +1540,7 @@ fun TurnConversationPane(
                                 start = 14.dp,
                                 end = 14.dp,
                             ),
-                        onLoadEarlierMessages = historyLoading.load.takeIf { historyLoading.showHeader },
+                        onLoadEarlierMessages = historyLoading.load.takeIf { historyLoading.showHeader && !historyLoading.reachedStart },
                         assistantUndoChangeSetsByMessageId = assistantUndoChangeSetsByMessageId,
                     applyingUndoChangeSetIds = applyingUndoChangeSetIds,
                     onUndoAssistantChanges = { changeSet ->
@@ -1442,7 +1561,7 @@ fun TurnConversationPane(
                             } catch (cancel: CancellationException) { throw cancel }
                             catch (failure: Exception) {
                                 android.util.Log.e("RemodexLedger", "apply change set", failure)
-                                inlineUndoError = formatTurnSendError(failure)
+                                inlineUndoError = formatTurnSendError(failure, context)
                             } finally {
                                 applyingUndoChangeSetIds = applyingUndoChangeSetIds - changeSet.id
                             }
@@ -1454,7 +1573,7 @@ fun TurnConversationPane(
                         lastError = null
                     },
                     forkThreadEnabled =
-                        ready &&
+                        !threadId.startsWith("antigravity:") && ready &&
                             connectionState is ConnectionState.Connected &&
                             !isThreadRunning &&
                             !forkingThread,
@@ -1494,10 +1613,28 @@ fun TurnConversationPane(
                     onClick = {
                         awaitingUserScrollEnd = false
                         readingEarlier = false
+                        pulledHistoryAtTop = false
                         scope.launch {
                             listState.stopScroll()
                             compactComposer = false
+                            visibleTailCount = initialRenderTail
+                            firstRenderedMessageId = null
                             shouldAutoFollowBottom = true
+                            androidx.compose.runtime.withFrameNanos { }
+                            val total = listState.layoutInfo.totalItemsCount
+                            if (total > 0) {
+                                listState.scrollToItem(total - 1)
+                                androidx.compose.runtime.withFrameNanos { }
+                                val info = listState.layoutInfo
+                                val last = info.visibleItemsInfo.lastOrNull()
+                                val overflow = timelineBottomOverflow(
+                                    info.totalItemsCount, last?.index, last?.offset ?: 0, last?.size ?: 0,
+                                    info.viewportEndOffset, info.afterContentPadding,
+                                )
+                                if (overflow != null && overflow > 0) {
+                                    listState.scrollBy(overflow.toFloat())
+                                }
+                            }
                         }
                     },
                     modifier =
@@ -1541,7 +1678,7 @@ fun TurnConversationPane(
                             throw cancel
                         } catch (error: Exception) {
                             Log.e("RemodexSend", "Could not open retained draft stage=save-before-navigation thread=$threadId", error)
-                            lastError = formatTurnSendError(error)
+                            lastError = formatTurnSendError(error, context)
                         } finally {
                             sending = false
                         }
@@ -1619,7 +1756,7 @@ fun TurnConversationPane(
                     catch (cancel: CancellationException) { throw cancel }
                     catch (failure: Exception) {
                         Log.e("RemodexQueue", "queue action thread=$threadId", failure)
-                        lastError = formatTurnSendError(failure)
+                        lastError = formatTurnSendError(failure, context)
                     } finally { sending = false }
                 }
             }
@@ -1989,7 +2126,7 @@ fun TurnConversationPane(
                                         } catch (cancel: CancellationException) { throw cancel }
                                         catch (failure: Exception) {
                                             android.util.Log.e("RemodexCompact", "thread/compact/start", failure)
-                                            lastError = formatTurnSendError(failure)
+                                            lastError = formatTurnSendError(failure, context)
                                         } finally { compactBusy = false }
                                     }
                                 }
@@ -2095,7 +2232,7 @@ fun TurnConversationPane(
                                     cwd = activeThread?.gitWorkingDirectory, model = activeThread?.model))
                                 return@onFailure
                             }
-                            lastError = com.remodex.mobile.ui.turn.formatTurnSendError(e)
+                            lastError = com.remodex.mobile.ui.turn.formatTurnSendError(e, context)
                         }
                     }
                     return@TurnComposerBar
@@ -2143,7 +2280,7 @@ fun TurnConversationPane(
                     showForkThreadSheet = false
                     lastError = null
                 }.onFailure { e ->
-                    lastError = com.remodex.mobile.ui.turn.formatTurnSendError(e)
+                    lastError = com.remodex.mobile.ui.turn.formatTurnSendError(e, context)
                 }
                 forkingThread = false
             }

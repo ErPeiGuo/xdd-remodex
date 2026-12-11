@@ -3,6 +3,7 @@ package com.remodex.mobile.ui.settings
 import androidx.compose.animation.core.updateTransition
 import com.remodex.mobile.ui.shared.RemainingQuotaBar
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.*
@@ -98,12 +99,33 @@ private fun SeedDialog(seed: Int, onClose: () -> Unit, onApply: (Int) -> Unit) {
 }
 
 @Composable
-internal fun CurrentAccountCard(name: String, identity: String?, verification: String?, weekly: Int?, open: () -> Unit) {
+internal fun CurrentAccountCard(
+    name: String,
+    identity: String?,
+    verification: String?,
+    weekly: Int?,
+    agyEnabled: Boolean = false,
+    agyWeekly: Int? = null,
+    agyTierLabel: String? = null,
+    agyEmail: String? = null,
+    agyGroupSummary: String? = null,
+    openCodex: () -> Unit,
+    openAntigravity: () -> Unit = openCodex,
+) {
     val colors = MaterialTheme.colorScheme
-    Surface(onClick = open, shape = androidx.compose.foundation.shape.RoundedCornerShape(24.dp),
-        color = colors.surface, contentColor = colors.onSurface) {
+    Surface(
+        shape = androidx.compose.foundation.shape.RoundedCornerShape(24.dp),
+        color = colors.surface,
+        contentColor = colors.onSurface,
+    ) {
         Column {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = openCodex)
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Icon(painterResource(LucideR.drawable.lucide_ic_users), null, Modifier.size(18.dp), tint = colors.primary)
                     Text(stringResource(R.string.settings_manage_accounts), Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
@@ -123,8 +145,49 @@ internal fun CurrentAccountCard(name: String, identity: String?, verification: S
                         Text(stringResource(R.string.settings_week_left), style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
                     }
                 }
+                RemainingQuotaBar(weekly, Modifier.fillMaxWidth())
             }
-            RemainingQuotaBar(weekly, Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp))
+            if (agyEnabled) {
+                HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp), color = colors.outlineVariant)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(onClick = openAntigravity)
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("Antigravity", style = MaterialTheme.typography.titleMedium)
+                            agyTierLabel?.let {
+                                Text(it, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                            }
+                            agyEmail?.let {
+                                Text(
+                                    it,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        Column(horizontalAlignment = Alignment.End) {
+                            Text(agyWeekly?.let { "$it%" } ?: "—", style = MaterialTheme.typography.headlineMedium)
+                            Text(stringResource(R.string.settings_week_left), style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+                        }
+                        Icon(painterResource(LucideR.drawable.lucide_ic_chevron_right), null, Modifier.size(18.dp), tint = colors.onSurfaceVariant)
+                    }
+                    RemainingQuotaBar(agyWeekly, Modifier.fillMaxWidth())
+                    agyGroupSummary?.let {
+                        Text(
+                            it,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
         }
     }
 }

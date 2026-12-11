@@ -85,19 +85,21 @@ internal fun SessionEnvironmentSections(
             Text(stringResource(R.string.session_info_directory), style = MaterialTheme.typography.labelMedium, color = subdued)
             Text(directory, style = MaterialTheme.typography.bodyMedium)
         }
-        var cloudError by remember { mutableStateOf<String?>(null) }
-        TextButton(onClick = {
-            try {
-                uriHandler.openUri("https://chatgpt.com/codex")
-                cloudError = null
-            } catch (failure: IllegalArgumentException) {
-                Log.e("RemodexEnvironment", "stage=open_cloud_url", failure)
-                cloudError = failure.localizedMessage ?: failure.javaClass.name
+        if (!threadId.startsWith("antigravity:")) {
+            var cloudError by remember { mutableStateOf<String?>(null) }
+            TextButton(onClick = {
+                try {
+                    uriHandler.openUri("https://chatgpt.com/codex")
+                    cloudError = null
+                } catch (failure: IllegalArgumentException) {
+                    Log.e("RemodexEnvironment", "stage=open_cloud_url", failure)
+                    cloudError = failure.localizedMessage ?: failure.javaClass.name
+                }
+            }) {
+                Text(stringResource(R.string.composer_runtime_menu_cloud))
             }
-        }) {
-            Text(stringResource(R.string.composer_runtime_menu_cloud))
+            cloudError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
         }
-        cloudError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
         if (FeatureFlags.gitIntegrationEnabled) {
             TurnGitBranchAccessory(state = gitBranchPaneState, branchPickerEnabled = branchPickerEnabled,
                 isSwitchingBranch = isSwitchingGitBranch, onRefreshBranches = onRefreshGitBranches,

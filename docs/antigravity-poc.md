@@ -1,6 +1,6 @@
 # Antigravity ACP 最小接入验证
 
-这是独立、显式启动的实验入口，未接入正式 Bridge 路由或 Android，也不会重启现有服务。
+本文记录最初的独立、显式启动实验入口。后续首版 Bridge／Android 开发见 [集成说明](antigravity-integration.md)，原探针仍可独立运行，不会重启现有服务。
 只验证官方 `agy acp`，不读取、搬运或转换桌面客户端 Token，不调用私有模型接口。
 
 ## 本次真实验证（2026-12-07）
@@ -21,7 +21,7 @@
 - 返回的模型目录含 Gemini 和 Claude 条目；本次只实际调用了 Gemini，不据模型目录推断 Claude 已验证可用。
 - 本机发现 `.antigravity-hub-server` 远端服务组件及 `.gemini/antigravity` 会话数据；初始 PATH 没有 `agy`。
 
-**结论：独立新建的 ACP 聊天核心链路可行，尚未接入 Android。** 桌面已有会话未自动出现在首次 CLI 列表中；跨桌面会话接续、分叉、图片、长历史分页、手机断线重连和并发操作尚未验证。握手中的能力声明不等于这些功能已实测成功。
+**此阶段结论：独立新建的 ACP 聊天核心链路可行。** 桌面已有会话未自动出现在首次 CLI 列表中；跨桌面会话接续、分叉、图片、长历史分页、手机断线重连和并发操作尚未验证。握手中的能力声明不等于这些功能已实测成功。
 
 原始私有证据保存在 `.local/antigravity-poc/`：`probe-authenticated-1.jsonl`、`probe-authenticated-load.jsonl`、`live-extra.jsonl`、`live-model.jsonl`。`live-extra.js` 和 `live-model.js` 是本次明文实测脚本，包含本机测试路径及会话绑定，只作本次证据保留；可复用入口在下文。
 

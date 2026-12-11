@@ -14,13 +14,21 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.composables.icons.lucide.R as LucideR
 import com.remodex.mobile.R
+import com.remodex.mobile.core.model.AntigravityQuotaBucket
 import com.remodex.mobile.core.model.CodexRateLimitWindow
 import com.remodex.mobile.core.transport.ConnectionState
 import com.remodex.mobile.ui.LocalCodexRepository
 
 @Composable
-internal fun SessionInfoOverview(quota: CodexRateLimitWindow?, running: Boolean,
-    onUsage: () -> Unit, onSettings: (() -> Unit)?) {
+internal fun SessionInfoOverview(
+    quota: CodexRateLimitWindow?,
+    running: Boolean,
+    onUsage: () -> Unit,
+    onSettings: (() -> Unit)?,
+    agyWeekly: AntigravityQuotaBucket? = null,
+    agyFiveHour: AntigravityQuotaBucket? = null,
+    isAntigravity: Boolean = false,
+) {
     val repository = LocalCodexRepository.current
     val thread by repository.activeThreadId.collectAsStateWithLifecycle()
     val snapshots by repository.contextWindowUsageByThread.collectAsStateWithLifecycle()
@@ -34,20 +42,47 @@ internal fun SessionInfoOverview(quota: CodexRateLimitWindow?, running: Boolean,
         running -> R.string.turn_usage_runtime_running
         else -> null
     }
-    if (state != null) {
-        Text(stringResource(state), Modifier.padding(start = 16.dp, top = 4.dp),
-            style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    }
+    val providerLabel = if (isAntigravity) "Antigravity" else "Codex"
+    val headerLine = if (state != null) "$providerLabel · ${stringResource(state)}" else providerLabel
+    Text(
+        headerLine,
+        Modifier.padding(start = 16.dp, top = 4.dp),
+        style = MaterialTheme.typography.labelMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
     Row(Modifier.fillMaxWidth().padding(start = 8.dp, end = 2.dp, bottom = 2.dp),
         verticalAlignment = Alignment.Top) {
-        InfoMetric(stringResource(R.string.session_info_quota), quota?.remainingPercent,
-            quota?.resetsAt?.let { weeklyQuotaCountdown(it, compact = true) }, onUsage, Modifier.weight(1f))
-        Box(Modifier.weight(1f)) {
-            InfoMetric(stringResource(R.string.session_info_context), usage?.percentUsed,
-                usage?.let { stringResource(R.string.session_info_token_counts, it.tokensUsedFormatted, it.tokenLimitFormatted) },
-                onUsage, Modifier.fillMaxWidth(), reserveSettingsSpace = onSettings != null)
-            if (onSettings != null) IconButton(onClick = onSettings, modifier = Modifier.align(Alignment.TopEnd)) {
-                Icon(painterResource(LucideR.drawable.lucide_ic_settings), stringResource(R.string.nav_settings), Modifier.size(18.dp))
+        if (isAntigravity) {
+            InfoMetric(
+                stringResource(R.string.session_info_quota),
+                agyWeekly?.remainingPercent,
+                agyWeekly?.resetAt?.let { weeklyQuotaCountdown(it, compact = true) },
+                onUsage,
+                Modifier.weight(1f),
+            )
+            Box(Modifier.weight(1f)) {
+                InfoMetric(
+                    stringResource(R.string.agy_session_info_5h),
+                    agyFiveHour?.remainingPercent,
+                    agyFiveHour?.resetAt?.let { weeklyQuotaCountdown(it, compact = true) },
+                    onUsage,
+                    Modifier.fillMaxWidth(),
+                    reserveSettingsSpace = onSettings != null,
+                )
+                if (onSettings != null) IconButton(onClick = onSettings, modifier = Modifier.align(Alignment.TopEnd)) {
+                    Icon(painterResource(LucideR.drawable.lucide_ic_settings), stringResource(R.string.nav_settings), Modifier.size(18.dp))
+                }
+            }
+        } else {
+            InfoMetric(stringResource(R.string.session_info_quota), quota?.remainingPercent,
+                quota?.resetsAt?.let { weeklyQuotaCountdown(it, compact = true) }, onUsage, Modifier.weight(1f))
+            Box(Modifier.weight(1f)) {
+                InfoMetric(stringResource(R.string.session_info_context), usage?.percentUsed,
+                    usage?.let { stringResource(R.string.session_info_token_counts, it.tokensUsedFormatted, it.tokenLimitFormatted) },
+                    onUsage, Modifier.fillMaxWidth(), reserveSettingsSpace = onSettings != null)
+                if (onSettings != null) IconButton(onClick = onSettings, modifier = Modifier.align(Alignment.TopEnd)) {
+                    Icon(painterResource(LucideR.drawable.lucide_ic_settings), stringResource(R.string.nav_settings), Modifier.size(18.dp))
+                }
             }
         }
     }

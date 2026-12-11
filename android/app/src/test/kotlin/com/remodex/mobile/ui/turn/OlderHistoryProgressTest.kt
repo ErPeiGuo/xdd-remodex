@@ -202,4 +202,157 @@ class OlderHistoryProgressTest {
             loadOlderHistoryUntilVisibleProgress("row-10", { listOf(row(10)) }, { page }, { throw CancellationException("left thread") })
         }
     }
+
+    @Test fun antigravityEarlierAssistantReplyInSameTurnCountsAsVisibleProgress() = runTest {
+        val agyThread = "antigravity:desktop:t1"
+        val tail = CodexMessage(
+            id = "a-tail", threadId = agyThread, role = CodexMessageRole.assistant,
+            text = "尾句确认", itemId = "item-tail", turnId = "turn-1", createdAt = Instant.EPOCH,
+        )
+        val earlier = CodexMessage(
+            id = "a-earlier", threadId = agyThread, role = CodexMessageRole.assistant,
+            text = "完整主回复", itemId = "item-earlier", turnId = "turn-1", createdAt = Instant.EPOCH,
+        )
+        var rows = listOf(tail)
+        var page = state("p1")
+        var calls = 0
+        loadOlderHistoryUntilVisibleProgress("a-tail", { rows }, { page }, {
+            calls++
+            rows = listOf(earlier) + rows
+            page = state("p2")
+        })
+        // Should stop immediately after receiving the earlier visible AGY assistant reply.
+        assertEquals(1, calls)
+    }
+
+    @Test fun antigravityOlderRevealAlignsToTurnStartAcrossFoldedSystemWork() {
+        val threadId = "antigravity:desktop:heavy"
+        val rows = buildList {
+            for (turn in 1..4) {
+                val turnId = "$threadId:turn:$turn"
+                add(
+                    CodexMessage(
+                        id = "$turnId-user",
+                        threadId = threadId,
+                        role = CodexMessageRole.user,
+                        kind = CodexMessageKind.chat,
+                        text = "问题 $turn",
+                        createdAt = Instant.EPOCH.plusSeconds(turn * 100L),
+                        turnId = turnId,
+                    ),
+                )
+                for (step in 1..35) {
+                    add(
+                        CodexMessage(
+                            id = "$turnId-sys-$step",
+                            threadId = threadId,
+                            role = CodexMessageRole.system,
+                            kind = CodexMessageKind.commandExecution,
+                            text = "step $step",
+                            createdAt = Instant.EPOCH.plusSeconds(turn * 100L + step),
+                            turnId = turnId,
+                        ),
+                    )
+                }
+                add(
+                    CodexMessage(
+                        id = "$turnId-assistant",
+                        threadId = threadId,
+                        role = CodexMessageRole.assistant,
+                        kind = CodexMessageKind.chat,
+                        text = "回答 $turn",
+                        createdAt = Instant.EPOCH.plusSeconds(turn * 100L + 50),
+                        turnId = turnId,
+                    ),
+                )
+            }
+        }
+        val boundary = rows.indexOfFirst { it.id == "$threadId:turn:4-user" }
+        val start = antigravityOlderHistoryRevealStart(rows, boundary)
+        // 3 turns = 6 visible dialogue messages spanning 111 raw rows (< maxRawMessages=180), aligned to turn 1 start.
+        assertEquals(0, start)
+        assertEquals("$threadId:turn:1-user", rows[start].id)
+        assertEquals(6, countOlderVisibleConversationMessages(rows.subList(start, boundary), boundary - start))
+    }
+
+    @Test fun antigravityRemoteProgressContinuesAcrossPagesUntilFourVisibleMessages() = runTest {
+        val threadId = "antigravity:desktop:paged"
+        fun turnRows(turn: Int): List<CodexMessage> {
+            val turnId = "$threadId:turn:$turn"
+            return buildList {
+                add(
+                    CodexMessage(
+                        id = "$turnId-user",
+                        threadId = threadId,
+                        role = CodexMessageRole.user,
+                        kind = CodexMessageKind.chat,
+                        text = "Q$turn",
+                        createdAt = Instant.EPOCH,
+                        turnId = turnId,
+                    ),
+                )
+                repeat(40) { idx ->
+                    add(
+                        CodexMessage(
+                            id = "$turnId-tool-$idx",
+                            threadId = threadId,
+                            role = CodexMessageRole.system,
+                            kind = CodexMessageKind.commandExecution,
+                            text = "cmd $idx",
+                            createdAt = Instant.EPOCH,
+                            turnId = turnId,
+                        ),
+                    )
+                }
+                add(
+                    CodexMessage(
+                        id = "$turnId-assistant",
+                        threadId = threadId,
+                        role = CodexMessageRole.assistant,
+                        kind = CodexMessageKind.chat,
+                        text = "A$turn",
+                        createdAt = Instant.EPOCH,
+                        turnId = turnId,
+                    ),
+                )
+            }
+        }
+
+        val currentAnchor = CodexMessage(
+            id = "anchor-turn4-user",
+            threadId = threadId,
+            role = CodexMessageRole.user,
+            kind = CodexMessageKind.chat,
+            text = "latest",
+            createdAt = Instant.EPOCH,
+            turnId = "$threadId:turn:4",
+        )
+        var rows = listOf(currentAnchor)
+        var pagination = state("c1")
+        var fetches = 0
+
+        loadOlderHistoryUntilVisibleProgress(
+            beforeMessageId = currentAnchor.id,
+            messages = { rows },
+            pagination = { pagination },
+            minVisibleMessages = 4,
+            loadPage = {
+                fetches++
+                when (fetches) {
+                    1 -> {
+                        rows = turnRows(3) + rows
+                        pagination = state("c2")
+                    }
+                    2 -> {
+                        rows = turnRows(2) + rows
+                        pagination = state(null)
+                    }
+                }
+            },
+        )
+
+        assertEquals(2, fetches)
+        val boundary = olderHistoryBoundary(rows, currentAnchor.id)
+        assertEquals(4, countOlderVisibleConversationMessages(rows, boundary))
+    }
 }

@@ -1,11 +1,14 @@
 package com.remodex.mobile.data
 
 import com.remodex.mobile.core.model.JSONValue
+import com.remodex.mobile.core.model.RPCMessage
+import com.remodex.mobile.services.fetchLatestTurnSnapshot
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.test.runTest
 
 class ThreadTurnSnapshotTest {
     @Test
@@ -176,6 +179,99 @@ class ThreadTurnSnapshotTest {
         assertEquals("turn-live", snapshot.interruptibleTurnId)
         assertEquals("turn-done", snapshot.latestTurnId)
         assertFalse(snapshot.hasInterruptibleTurnWithoutId)
+    }
+
+    @Test
+    fun fromThreadObject_readsObjectStatusTypeActiveAndTreatsIdleObjectAsNotInterruptible() {
+        val activeSnapshot =
+            ThreadTurnSnapshot.fromThreadObject(
+                mapOf(
+                    "status" to JSONValue.Obj(mapOf("type" to JSONValue.Str("active"))),
+                    "turns" to
+                        JSONValue.Arr(
+                            listOf(
+                                turn(id = "turn-prev", status = "completed"),
+                            ),
+                        ),
+                ),
+            )
+        assertNull(activeSnapshot.interruptibleTurnId)
+        assertEquals("turn-prev", activeSnapshot.latestTurnId)
+        assertTrue(activeSnapshot.hasInterruptibleTurnWithoutId)
+
+        val idleSnapshot =
+            ThreadTurnSnapshot.fromThreadObject(
+                mapOf(
+                    "status" to JSONValue.Obj(mapOf("type" to JSONValue.Str("idle"))),
+                    "turns" to
+                        JSONValue.Arr(
+                            listOf(
+                                turn(id = "turn-prev", status = "completed"),
+                            ),
+                        ),
+                ),
+            )
+        assertNull(idleSnapshot.interruptibleTurnId)
+        assertEquals("turn-prev", idleSnapshot.latestTurnId)
+        assertFalse(idleSnapshot.hasInterruptibleTurnWithoutId)
+
+        val notLoadedSnapshot =
+            ThreadTurnSnapshot.fromThreadObject(
+                mapOf(
+                    "status" to JSONValue.Obj(mapOf("type" to JSONValue.Str("notLoaded"))),
+                ),
+            )
+        assertNull(notLoadedSnapshot.interruptibleTurnId)
+        assertFalse(notLoadedSnapshot.hasInterruptibleTurnWithoutId)
+    }
+
+    @Test
+    fun fetchLatestTurnSnapshot_extractsTurnRevisionFromSummaryMetadata() = runTest {
+        val snapshot =
+            fetchLatestTurnSnapshot("antigravity:desktop:carplay") { method, _ ->
+                when (method) {
+                    "thread/read" ->
+                        RPCMessage(
+                            result =
+                                JSONValue.Obj(
+                                    mapOf(
+                                        "thread" to
+                                            JSONValue.Obj(
+                                                mapOf(
+                                                    "id" to JSONValue.Str("antigravity:desktop:carplay"),
+                                                    "status" to JSONValue.Obj(mapOf("type" to JSONValue.Str("idle"))),
+                                                ),
+                                            ),
+                                    ),
+                                ),
+                        )
+                    "thread/turns/list" ->
+                        RPCMessage(
+                            result =
+                                JSONValue.Obj(
+                                    mapOf(
+                                        "data" to
+                                            JSONValue.Arr(
+                                                listOf(
+                                                    JSONValue.Obj(
+                                                        mapOf(
+                                                            "id" to JSONValue.Str("turn-6604"),
+                                                            "status" to JSONValue.Str("completed"),
+                                                            "itemCount" to JSONValue.NumLong(46),
+                                                            "lastItemId" to JSONValue.Str("turn-6604:step:6685:message"),
+                                                        ),
+                                                    ),
+                                                ),
+                                            ),
+                                        "nextCursor" to JSONValue.Null,
+                                    ),
+                                ),
+                        )
+                    else -> error("unexpected method $method")
+                }
+            }
+        assertEquals("turn-6604", snapshot.latestSuccessfulTurnId)
+        assertEquals("turn-6604:step:6685:message#46", snapshot.latestSuccessfulTurnRevision)
     }
 
     private fun turn(

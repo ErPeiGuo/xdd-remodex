@@ -329,7 +329,7 @@ class RootViewModel(
                                 if (recoveryDecision.shouldDropSavedRelaySession) {
                                     recoveryDecision.fallbackMessage
                                 } else {
-                                    error.message?.trim()?.takeIf { it.isNotEmpty() }
+                                    com.remodex.mobile.ui.turn.formatTurnSendError(error).trim().takeIf { it.isNotEmpty() }
                                         ?: recoveryDecision.fallbackMessage
                                 },
                         )
@@ -388,7 +388,7 @@ class RootViewModel(
                             if (recoveryDecision.shouldDropSavedRelaySession) {
                                 recoveryDecision.fallbackMessage
                             } else {
-                                error.message?.trim()?.takeIf { it.isNotEmpty() }
+                                com.remodex.mobile.ui.turn.formatTurnSendError(error).trim().takeIf { it.isNotEmpty() }
                                     ?: recoveryDecision.fallbackMessage
                             },
                     )

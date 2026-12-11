@@ -40,6 +40,32 @@ class CodexSidebarSnapshotTest {
         assertEquals("recent",result.threads.first().id)
         assertEquals(6,calls.size)
     }
+    @Test fun mixedProvidersUseOneRecentOrderAndOnlyExplicitPins() = runTest {
+        fun agy(id: String, visit: Long, status: String) = JSONValue.Obj(row(id, visit, 200).map + mapOf(
+            "status" to JSONValue.Obj(mapOf("type" to JSONValue.Str(status))),
+            "title" to JSONValue.Str("Same title"), "cwd" to JSONValue.Str("/projects/demo"),
+        ))
+        val running = agy("antigravity:desktop:running", 1796633000000, "active")
+        val recent = agy("antigravity:desktop:recent", 1796632800000, "idle")
+        val pinned = agy("antigravity:desktop:pinned", 1796632700000, "idle")
+        val codex = row("codex", 1796632900000, 999999)
+        val repo = MinimalSendRepository { method, params ->
+            val p = params!!.objectValue!!
+            when {
+                method == "threadSection/list" -> response(listOf(JSONValue.Obj(mapOf("id" to JSONValue.Str(ThreadListSync.PINNED_SECTION_ID)))))
+                p["archived"]?.boolValue == true -> response(emptyList())
+                p["sectionId"]?.stringValue != null -> response(listOf(pinned))
+                else -> response(listOf(codex, pinned, recent, running))
+            }
+        }
+        val result = ThreadListSync.fetchSnapshot(repo)
+        assertEquals(listOf("antigravity:desktop:running", "codex", "antigravity:desktop:recent", "antigravity:desktop:pinned"), result.sidebar.recentThreadIds)
+        assertEquals(listOf("antigravity:desktop:pinned"), result.sidebar.pinnedThreadIds)
+        assertEquals(ThreadRuntimeStatus.Active, result.threads.first().runtimeStatus)
+        val groups = com.remodex.mobile.ui.sidebar.sidebarHomeGroups(result.threads, result.sidebar.pinnedThreadIds,
+            result.sidebar.recentThreadIds, result.threads.filter { it.runtimeStatus == ThreadRuntimeStatus.Active }.map { it.id }.toSet())
+        assertEquals(listOf(listOf("antigravity:desktop:running"), listOf("antigravity:desktop:pinned"), listOf("codex", "antigravity:desktop:recent")), groups.map { it.threads.map(CodexThread::id) })
+    }
     @Test fun sectionFailureAndCancellationPreserveOriginalEvidence() = runTest {
         for(failure in listOf(java.io.IOException("source",IllegalArgumentException("cause")),CancellationException("cancelled"))) {
             val repo=MinimalSendRepository {method,_->if(method=="threadSection/list") throw failure else response(emptyList())}

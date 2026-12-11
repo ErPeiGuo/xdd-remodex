@@ -85,4 +85,32 @@ class ComposerPredictionsTest {
         store.finish(retry, null)
         assertNull(store.checked("a", store.beginCheck("a"), "1"))
     }
+
+    @Test fun sameTurnWithNewRevisionResamplesInsteadOfReusingStalePrediction() {
+        val check1 = store.beginCheck("a")
+        val firstReq = store.checked("a", check1, "step:6604", revision = "step:6678:message#40")!!
+        assertEquals("step:6678:message#40", firstReq.revision)
+        store.finish(firstReq, "打包好了吗？把安装包发出来我测试下")
+        assertEquals("打包好了吗？把安装包发出来我测试下", store.suggestions.value["a"]?.text)
+
+        // Recheck with identical revision reuses memory cache without sending a new request.
+        assertNull(store.checked("a", store.beginCheck("a"), "step:6604", revision = "step:6678:message#40"))
+        assertEquals("打包好了吗？把安装包发出来我测试下", store.suggestions.value["a"]?.text)
+
+        // After background wake-up finishes under the exact same turnId, revision advances -> resamples cleanly.
+        val secondReq = store.checked("a", store.beginCheck("a"), "step:6604", revision = "step:6685:message#46")!!
+        assertEquals("step:6685:message#46", secondReq.revision)
+        assertNull(store.suggestions.value["a"])
+        store.finish(secondReq, "我安装实测一下无损音质")
+        assertEquals("我安装实测一下无损音质", store.suggestions.value["a"]?.text)
+    }
+
+    @Test fun checkedWithRevisionUpgradesPriorRevisionlessLivePrediction() {
+        val liveReq = store.completed("a", "step:6604")!!
+        store.finish(liveReq, "旧的临时预测")
+        val recheckReq = store.checked("a", store.beginCheck("a"), "step:6604", revision = "step:6685:message#46")!!
+        assertEquals("step:6685:message#46", recheckReq.revision)
+        store.finish(recheckReq, "新的最终预测")
+        assertEquals("新的最终预测", store.suggestions.value["a"]?.text)
+    }
 }

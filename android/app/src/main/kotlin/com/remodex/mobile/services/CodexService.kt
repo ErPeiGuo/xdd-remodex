@@ -196,6 +196,16 @@ class CodexService(
 
     internal val _hasResolvedRateLimitsSnapshot = MutableStateFlow(false)
 
+    internal val antigravityAccountLock = Any()
+    internal var antigravityAccountLastFetchMs: Long = 0L
+    internal var antigravityAccountInFlight: Boolean = false
+    internal val _antigravityAccount = MutableStateFlow<com.remodex.mobile.core.model.AntigravityAccountSnapshot?>(null)
+    override val antigravityAccount: StateFlow<com.remodex.mobile.core.model.AntigravityAccountSnapshot?> = _antigravityAccount.asStateFlow()
+    internal val _isLoadingAntigravityAccount = MutableStateFlow(false)
+    override val isLoadingAntigravityAccount: StateFlow<Boolean> = _isLoadingAntigravityAccount.asStateFlow()
+    internal val _antigravityAccountError = MutableStateFlow<String?>(null)
+    override val antigravityAccountError: StateFlow<String?> = _antigravityAccountError.asStateFlow()
+
     private val _gitStackedActionProgress =
         MutableSharedFlow<GitStackedActionProgressEvent>(extraBufferCapacity = 16)
     override val gitStackedActionProgress: SharedFlow<GitStackedActionProgressEvent> =
@@ -541,6 +551,8 @@ class CodexService(
                 if (_activeThreadId.value == thread) predictionStore.completed(thread, turn)?.let { requestComposerPrediction(it) }
             },
             onTurnCompletedActivity = { th, _ ->
+                if (_activeThreadId.value != th) hydratedThreadIds.remove(th)
+                scheduleAuthoritativeAntigravityCatchUp(th)
                 recheckDeferredHistoryAfterTurn(th)
                 // Read/unread comes from Codex receipts, never from inferred local completions.
                 scope.launch {
@@ -616,6 +628,24 @@ class CodexService(
             threadStatusRefreshGuard.changed(th)
             _runningTurnIdByThread.value = _runningTurnIdByThread.value + (th to t)
             _protectedRunningFallbackThreadIds.value = _protectedRunningFallbackThreadIds.value - th
+        }
+    }
+
+    internal fun scheduleAuthoritativeAntigravityCatchUp(threadId: String) {
+        val tid = threadId.trim()
+        if (!sessionReady || !tid.startsWith("antigravity:")) return
+        hydratedThreadIds.remove(tid)
+        if (_activeThreadId.value != tid) return
+        val generation = connectionGeneration
+        scope.launch(Dispatchers.IO) {
+            if (!sessionReady || connectionGeneration != generation || _activeThreadId.value != tid) return@launch
+            try {
+                syncThreadHistoryInternal(tid, force = true, replaceInFlight = true)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                Log.w("RemodexHistory", "operation=agy-catchup thread=$tid", failure)
+            }
         }
     }
 
@@ -755,6 +785,9 @@ class CodexService(
     }
 
     override suspend fun refreshRateLimits() = refreshRateLimitsForRepository()
+
+    override suspend fun refreshAntigravityAccount(force: Boolean) =
+        refreshAntigravityAccountForRepository(force)
 
     override suspend fun refreshContextWindowUsage(threadId: String) =
         refreshContextWindowUsageForRepository(threadId)

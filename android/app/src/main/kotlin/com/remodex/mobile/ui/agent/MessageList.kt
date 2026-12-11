@@ -2,6 +2,12 @@ package com.remodex.mobile.ui.agent
 
 import androidx.lifecycle.repeatOnLifecycle
 import android.content.ClipData
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -17,6 +23,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Undo
@@ -26,9 +33,11 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -42,6 +51,11 @@ import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.toClipEntry
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
@@ -53,9 +67,14 @@ import com.remodex.mobile.core.model.CodexMessage
 import com.remodex.mobile.core.model.CodexMessageDeliveryState
 import com.remodex.mobile.core.model.CodexMessageRole
 import com.remodex.mobile.core.model.CommandExecutionDetails
+import com.remodex.mobile.ui.turn.AntigravityStepsCard
+import com.remodex.mobile.ui.turn.LocalLiveTimelineMotion
 import com.remodex.mobile.ui.turn.ReasoningSummaryRow
 import com.remodex.mobile.ui.turn.ChatDetailSheet
 import com.remodex.mobile.ui.turn.TimelineActionRow
+import com.remodex.mobile.ui.turn.liveTimelineItemEnterMotion
+import com.remodex.mobile.ui.turn.rememberLiveTimelineMotionController
+import com.remodex.mobile.ui.turn.transientStatusEnterMotion
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.rounded.ChevronRight
 import com.remodex.mobile.ui.turn.TurnMessageRow
@@ -79,6 +98,10 @@ internal fun MessageList(
     isLoadingOlderHistory: Boolean = false,
     olderHistoryError: String? = null,
     onLoadEarlierMessages: (() -> Unit)? = null,
+    showHistoryHeader: Boolean = onLoadEarlierMessages != null,
+    reachedHistoryStart: Boolean = false,
+    threadId: String = "",
+    liveMotionReady: Boolean = false,
     commandExecutionDetailsByItemId: Map<String, CommandExecutionDetails> = emptyMap(),
     onOpenFullMessage: ((CodexMessage) -> Unit)? = null,
     editableMessageId: String? = null,
@@ -153,7 +176,11 @@ internal fun MessageList(
     onUndoAssistantChanges: ((AIChangeSet) -> Unit)? = null,
 ) {
     val messages = presentation.messages
-    val lastAssistantIndex = messages.indexOfLast { it.role == CodexMessageRole.assistant }
+    val lastAssistantIndex =
+        messages.indexOfLast { message ->
+            message.role == CodexMessageRole.assistant &&
+                (message.text.isNotBlank() || message.attachments.isNotEmpty() || message.structuredUserInputRequest != null)
+        }
     val lastAssistantMessage = messages.getOrNull(lastAssistantIndex)
     val showTrailingActions =
         shouldShowAssistantTrailingActions(
@@ -165,6 +192,12 @@ internal fun MessageList(
     val scope = rememberCoroutineScope()
     val timelineItems = presentation.items
     val transientStatusText = presentation.statusText
+    val resolvedThreadKey = threadId.ifBlank { messages.firstOrNull()?.threadId ?: "" }
+    val liveMotionController = rememberLiveTimelineMotionController(
+        threadId = resolvedThreadKey,
+        items = timelineItems,
+        liveEligible = liveMotionReady,
+    )
     val lastAssistantDisplayIndex =
         remember(timelineItems) {
             timelineItems.indexOfLast { item ->
@@ -202,11 +235,12 @@ internal fun MessageList(
     }
 
     Box(modifier = modifier.fillMaxSize()) {
-        if (messages.isEmpty() && !presentation.hasActivityRow && onLoadEarlierMessages == null) {
+        if (messages.isEmpty() && !presentation.hasActivityRow && !showHistoryHeader) {
             Box(modifier = Modifier.fillMaxSize()) {
                 if (showEmptyContent) emptyContent()
             }
         } else {
+            CompositionLocalProvider(LocalLiveTimelineMotion provides liveMotionController) {
             LazyColumn(
                 state = listState,
                 // Chat should stop at its boundary without Android's edge stretch/rebound.
@@ -215,27 +249,45 @@ internal fun MessageList(
                 verticalArrangement = arrangement,
                 contentPadding = contentPadding,
             ) {
-                if (onLoadEarlierMessages != null) {
+                if (showHistoryHeader) {
                     item(key = "load-earlier-messages") {
                         Column(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
-                            TextButton(
-                                onClick = onLoadEarlierMessages,
-                                enabled = canLoadEarlierMessages && !isLoadingOlderHistory,
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                if (isLoadingOlderHistory) {
-                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                                } else {
-                                    Text(
-                                        if (hiddenEarlierCount > 0) {
-                                            stringResource(R.string.turn_timeline_load_earlier_messages, hiddenEarlierCount)
-                                        } else {
-                                            stringResource(R.string.turn_timeline_load_older_history)
-                                        },
-                                    )
+                            if (reachedHistoryStart && !isLoadingOlderHistory && olderHistoryError.isNullOrBlank()) {
+                                Text(
+                                    text = stringResource(R.string.turn_timeline_history_start_reached),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 8.dp),
+                                )
+                            } else {
+                                TextButton(
+                                    onClick = { onLoadEarlierMessages?.invoke() },
+                                    enabled = onLoadEarlierMessages != null && canLoadEarlierMessages && !isLoadingOlderHistory,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    if (isLoadingOlderHistory) {
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                            Text(text = stringResource(R.string.turn_timeline_loading_older_history))
+                                        }
+                                    } else {
+                                        Text(
+                                            if (hiddenEarlierCount > 0) {
+                                                stringResource(R.string.turn_timeline_load_earlier_messages, hiddenEarlierCount)
+                                            } else {
+                                                stringResource(R.string.turn_timeline_load_older_history)
+                                            },
+                                        )
+                                    }
                                 }
                             }
                             olderHistoryError?.takeIf { it.isNotBlank() }?.let { err ->
@@ -255,12 +307,14 @@ internal fun MessageList(
                     contentType = { _, item -> item.contentType() },
                 ) { index, item ->
                     Column(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .then(liveTimelineItemEnterMotion(item)),
                         verticalArrangement = Arrangement.spacedBy(0.dp),
                     ) {
                         TimelineListItemContent(
                             item = item,
-                            groupDuration = if (item is TimelineListItem.AssistantWorkGroup)
+                            groupDuration = if (item is TimelineListItem.AssistantWorkGroup && item.showDuration)
                                 activityTimings[item.messages.firstNotNullOfOrNull { it.turnId }]?.finalDuration else null,
                             messageContent = messageContent,
                             commandExecutionDetailsByItemId = commandExecutionDetailsByItemId,
@@ -349,10 +403,21 @@ internal fun MessageList(
                 }
                 if (transientStatusText != null) {
                     item(key = "transient-activity-status") {
-                        Column {
+                        Column(
+                            modifier = Modifier.then(
+                                transientStatusEnterMotion(activeTurnId ?: transientStatusText.resource),
+                            ),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
                             TransientActivityStatusRow(transientStatusText, activityTimings[activeTurnId], Modifier.fillMaxWidth())
                             if (presentation.activeSummary.isNotEmpty()) {
                                 ReasoningSummaryRow(presentation.activeSummary)
+                            }
+                            if (presentation.activeAntigravitySteps.isNotEmpty()) {
+                                AntigravityStepsCard(
+                                    steps = presentation.activeAntigravitySteps,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
                             }
                         }
                     }
@@ -361,6 +426,44 @@ internal fun MessageList(
                     item(key = PREDICTION_FOOTER_KEY, contentType = PREDICTION_FOOTER_KEY) {
                         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) { predictionFooter() }
                     }
+                }
+            }
+            }
+        }
+        AnimatedVisibility(
+            visible = isLoadingOlderHistory && messages.isNotEmpty(),
+            enter = fadeIn() + slideInVertically { -it / 2 },
+            exit = fadeOut() + slideOutVertically { -it / 2 },
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 10.dp),
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                contentColor = MaterialTheme.colorScheme.onSurface,
+                shadowElevation = 4.dp,
+                tonalElevation = 2.dp,
+                border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+                modifier = Modifier.semantics {
+                    liveRegion = LiveRegionMode.Polite
+                    progressBarRangeInfo = ProgressBarRangeInfo.Indeterminate
+                },
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(14.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    Text(
+                        text = stringResource(R.string.turn_timeline_loading_older_history),
+                        style = MaterialTheme.typography.labelMedium,
+                    )
                 }
             }
         }

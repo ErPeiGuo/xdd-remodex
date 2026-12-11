@@ -51,7 +51,17 @@ internal fun TurnComposerUsageStrip(
     repository: CodexRepository,
     modifier: Modifier = Modifier,
 ) {
-    var sheetOpen by rememberSaveable { mutableStateOf(false) }
+    var sheetOpen by rememberSaveable(threadId) { mutableStateOf(false) }
+    if (threadId.startsWith("antigravity:")) {
+        AntigravityComposerUsageStrip(
+            threadId = threadId,
+            repository = repository,
+            sheetOpen = sheetOpen,
+            onSetSheetOpen = { sheetOpen = it },
+            modifier = modifier,
+        )
+        return
+    }
     val openSheetCd = stringResource(R.string.cd_turn_usage_open_sheet)
     val ready by repository.isSessionReady.collectAsStateWithLifecycle()
     val conn by repository.connectionState.collectAsStateWithLifecycle()
@@ -237,6 +247,125 @@ private fun RateLimitStripLines(
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun AntigravityComposerUsageStrip(
+    threadId: String,
+    repository: CodexRepository,
+    sheetOpen: Boolean,
+    onSetSheetOpen: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val openSheetCd = stringResource(R.string.cd_turn_usage_open_sheet)
+    val refreshCd = stringResource(R.string.turn_usage_strip_refresh_cd)
+    val loadingCd = stringResource(R.string.cd_usage_combined_usage_loading)
+    val ready by repository.isSessionReady.collectAsStateWithLifecycle()
+    val conn by repository.connectionState.collectAsStateWithLifecycle()
+    val threads by repository.threads.collectAsStateWithLifecycle()
+    val agySnapshot by repository.antigravityAccount.collectAsStateWithLifecycle()
+    val agyLoading by repository.isLoadingAntigravityAccount.collectAsStateWithLifecycle()
+    val agyError by repository.antigravityAccountError.collectAsStateWithLifecycle()
+    val scope = rememberCoroutineScope()
+    val connected = conn is ConnectionState.Connected
+    val canRefresh = ready && connected && !agyLoading
+    val threadModel = remember(threadId, threads) { threads.firstOrNull { it.id == threadId }?.model }
+    val weekly = remember(agySnapshot, threadModel) { agySnapshot?.takeIf { it.enabled }?.weeklyBucketForModel(threadModel) }
+    val fiveHour = remember(agySnapshot, threadModel) { agySnapshot?.takeIf { it.enabled }?.fiveHourBucketForModel(threadModel) }
+
+    if (sheetOpen) {
+        ThreadUsageStatusBottomSheet(
+            visible = true,
+            onDismiss = { onSetSheetOpen(false) },
+            threadId = threadId,
+            repository = repository,
+            initialProvider = UsageQuotaProvider.Antigravity,
+        )
+    }
+
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Column(
+                modifier =
+                    Modifier
+                        .weight(1f)
+                        .clickable(onClick = { onSetSheetOpen(true) })
+                        .semantics { contentDescription = openSheetCd },
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (!ready || !connected) {
+                    Text(
+                        text = stringResource(R.string.usage_rate_limits_offline),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else if (weekly != null) {
+                    LinearProgressIndicator(
+                        progress = { weekly.remaining.toFloat().coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Text(
+                        text = stringResource(R.string.agy_quota_summary, weekly.remainingPercent),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    fiveHour?.let { bucket ->
+                        Text(
+                            text = "${stringResource(R.string.agy_session_info_5h)} · ${bucket.remainingPercent}%",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                } else if (agyLoading) {
+                    Text(
+                        text = stringResource(R.string.agy_usage_loading),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else if (agyError != null) {
+                    Text(
+                        text = agyError.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                } else {
+                    Text(
+                        text = stringResource(R.string.agy_usage_empty),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            if (agyLoading) {
+                CircularProgressIndicator(
+                    modifier =
+                        Modifier
+                            .size(18.dp)
+                            .semantics { contentDescription = loadingCd },
+                    strokeWidth = 2.dp,
+                )
+            }
+            IconButton(
+                onClick = { scope.launch { runCatching { repository.refreshAntigravityAccount(force = true) } } },
+                enabled = canRefresh,
+                modifier = Modifier.semantics { contentDescription = refreshCd },
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Refresh,
+                    contentDescription = null,
+                )
+            }
         }
     }
 }

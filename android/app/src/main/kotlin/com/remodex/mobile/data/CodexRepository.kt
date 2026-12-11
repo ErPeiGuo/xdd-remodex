@@ -116,6 +116,18 @@ interface CodexRepository {
     /** True after a successful read or an `account/rateLimits/updated` merge. */
     val hasResolvedRateLimitsSnapshot: StateFlow<Boolean>
 
+    /** Cached Antigravity account & quota snapshot (`remodex/antigravity/account/read`). */
+    val antigravityAccount: StateFlow<com.remodex.mobile.core.model.AntigravityAccountSnapshot?>
+        get() = EmptyAntigravityAccount
+
+    val isLoadingAntigravityAccount: StateFlow<Boolean>
+        get() = EmptyBooleanFalse
+
+    val antigravityAccountError: StateFlow<String?>
+        get() = EmptyNullableString
+
+    suspend fun refreshAntigravityAccount(force: Boolean = false) = Unit
+
     /** Cached `thread/contextWindow/read` snapshots keyed by thread id. */
     val contextWindowUsageByThread: StateFlow<Map<String, ContextWindowUsage>>
 
@@ -447,3 +459,6 @@ private val EmptyLoadingHistoryThreads = kotlinx.coroutines.flow.MutableStateFlo
 private val EmptyConversationQuestions = kotlinx.coroutines.flow.MutableStateFlow<Map<String, List<com.remodex.mobile.core.model.CodexStructuredUserInputRequest>>>(emptyMap())
 
 private val EmptyQueueErrors = kotlinx.coroutines.flow.MutableStateFlow(emptyMap<String,String>())
+private val EmptyAntigravityAccount = kotlinx.coroutines.flow.MutableStateFlow<com.remodex.mobile.core.model.AntigravityAccountSnapshot?>(null)
+private val EmptyBooleanFalse = kotlinx.coroutines.flow.MutableStateFlow(false)
+private val EmptyNullableString = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)

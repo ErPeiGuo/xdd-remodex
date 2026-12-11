@@ -1472,8 +1472,25 @@ fun MainShell(
                             request.reason,
                             cmdLine,
                         )
+                    val isAntigravityRequest = request.threadId?.startsWith("antigravity:") == true
+                    val requestThreadTitle =
+                        remember(request.threadId, threads) {
+                            threads.firstOrNull { it.id == request.threadId }?.displayTitle?.takeIf { it.isNotBlank() }
+                        }
+                    if (requestThreadTitle != null) {
+                        val providerPrefix = if (isAntigravityRequest) "Antigravity" else "Codex"
+                        Text(
+                            text = "$providerPrefix · $requestThreadTitle",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                        )
+                    }
                     Text(
-                        text = message ?: stringResource(R.string.approval_default_body),
+                        text = message ?: stringResource(
+                            if (isAntigravityRequest) R.string.agy_approval_default_body else R.string.approval_default_body,
+                        ),
                     )
                     Text(
                         text = stringResource(PendingRequestPresentation.approvalKindTitleRes(request.method)),

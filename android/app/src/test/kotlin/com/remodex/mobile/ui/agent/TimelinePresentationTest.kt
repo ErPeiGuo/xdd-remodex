@@ -3,6 +3,9 @@ package com.remodex.mobile.ui.agent
 import com.remodex.mobile.core.model.CodexMessage
 import com.remodex.mobile.core.model.CodexMessageKind
 import com.remodex.mobile.core.model.CodexMessageRole
+import com.remodex.mobile.core.model.CodexPlanState
+import com.remodex.mobile.core.model.CodexPlanStep
+import com.remodex.mobile.core.model.CodexPlanStepStatus
 import com.remodex.mobile.ui.turn.timelineBottomOverflow
 import java.time.Instant
 import kotlin.test.Test
@@ -90,6 +93,82 @@ class TimelinePresentationTest {
     fun shortContentAndEmptyContentDoNotRequestExtraScroll() {
         assertEquals(-300, timelineBottomOverflow(1, 0, 0, 100, 600, 200))
         assertEquals(0, timelineBottomOverflow(0, null, 0, 0, 600, 200))
+    }
+
+    @Test
+    fun antigravityStepsAppearOnceInActiveFooterAndDisappearWhenCompleted() {
+        val threadId = "antigravity:desktop:steps-demo"
+        val oldPlan = CodexMessage(
+            id = "old-plan",
+            threadId = threadId,
+            turnId = "turn-1",
+            itemId = "turn-1:plan",
+            role = CodexMessageRole.system,
+            kind = CodexMessageKind.plan,
+            text = "old",
+            createdAt = Instant.EPOCH,
+            planState = CodexPlanState(
+                steps = listOf(CodexPlanStep(step = "旧步骤", status = CodexPlanStepStatus.completed)),
+            ),
+        )
+        val livePlanEarly = CodexMessage(
+            id = "live-plan-1",
+            threadId = threadId,
+            turnId = "turn-2",
+            itemId = null,
+            role = CodexMessageRole.system,
+            kind = CodexMessageKind.plan,
+            text = "live-1",
+            createdAt = Instant.EPOCH,
+            isStreaming = true,
+            planState = CodexPlanState(
+                steps = listOf(
+                    CodexPlanStep(step = "步骤一", status = CodexPlanStepStatus.inProgress),
+                    CodexPlanStep(step = "步骤二", status = CodexPlanStepStatus.pending),
+                ),
+            ),
+        )
+        val livePlanLatest = livePlanEarly.copy(
+            id = "live-plan-2",
+            itemId = "turn-2:plan",
+            planState = CodexPlanState(
+                steps = listOf(
+                    CodexPlanStep(step = "步骤一", status = CodexPlanStepStatus.completed),
+                    CodexPlanStep(step = "步骤二", status = CodexPlanStepStatus.inProgress),
+                ),
+            ),
+        )
+        val messages = listOf(
+            message("u1", "第一问").copy(threadId = threadId, turnId = "turn-1", role = CodexMessageRole.user),
+            oldPlan,
+            message("a1", "第一答").copy(threadId = threadId, turnId = "turn-1"),
+            message("u2", "第二问").copy(threadId = threadId, turnId = "turn-2", role = CodexMessageRole.user),
+            livePlanEarly,
+            livePlanLatest,
+        )
+        val builder = TimelinePresentationBuilder()
+
+        // Running: no AGY plan rows in main timeline items; exactly the latest active turn steps in footer.
+        val running = builder.build(messages, running = true, activeTurnId = "turn-2")
+        assertTrue(running.items.none { it is TimelineListItem.Single && it.message.kind == CodexMessageKind.plan })
+        assertEquals(
+            listOf(
+                "步骤一" to CodexPlanStepStatus.completed,
+                "步骤二" to CodexPlanStepStatus.inProgress,
+            ),
+            running.activeAntigravitySteps.map { it.step to it.status },
+        )
+
+        // Completed: steps disappear cleanly from footer and never linger in timeline items.
+        val finished = builder.build(messages, running = false, activeTurnId = null)
+        assertTrue(finished.items.none { it is TimelineListItem.Single && it.message.kind == CodexMessageKind.plan })
+        assertTrue(finished.activeAntigravitySteps.isEmpty())
+
+        // Codex plan rows remain unaffected in the timeline.
+        val codexPlan = oldPlan.copy(id = "codex-plan", threadId = "codex-thread-1")
+        val codexPresentation = builder.build(listOf(codexPlan), running = false, activeTurnId = null)
+        assertTrue(codexPresentation.items.any { it is TimelineListItem.Single && it.message.kind == CodexMessageKind.plan })
+        assertTrue(codexPresentation.activeAntigravitySteps.isEmpty())
     }
 
     private fun message(id: String, text: String) = CodexMessage(

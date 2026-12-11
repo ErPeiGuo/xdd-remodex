@@ -235,6 +235,29 @@ internal class MessageTimelineStore(
         }
     }
 
+    /**
+     * Drop stale confirmed cache rows that are discontinuous from the latest authoritative item page,
+     * while preserving protected live/pending/streaming rows so older pages strictly prepend upward.
+     */
+    suspend fun replaceDiscontinuousHistory(
+        threadId: String,
+        incoming: List<CodexMessage>,
+        requireCurrentRequest: () -> Unit = {},
+    ) {
+        if (incoming.isEmpty()) return
+        mutex.withLock {
+            requireCurrentRequest()
+            val map = _messagesByThread.value.toMutableMap()
+            val protectedLive = map[threadId].orEmpty().filter(HistoryMemoryPolicy::protected)
+            val reconciled = reconcileDesktopTurnAliases(protectedLive, incoming)
+            rebuildSubagentIdentityDirectory(incoming + reconciled)
+            map[threadId] = HistoryMessageMerge.mergeItemPage(incoming, reconciled, older = false)
+                .map(::resolveSubagentMessageIdentities)
+                .let(ConversationQuestionCodec::reconcile)
+            publishQuestionMessages(map, threadId, retainPage = true)
+        }
+    }
+
     suspend fun removeTurnMessages(threadId: String, turnId: String) {
         markTurnRemoved(threadId, turnId)
         mutex.withLock {
@@ -552,23 +575,45 @@ internal class MessageTimelineStore(
                                 mergeSnapshot(m.text, finalText)
                             }
                     }
-                list[idx] =
+                val isFocusItem = (itemId ?: m.itemId)?.endsWith(":focus") == true
+                val updated =
                     m.copy(
                         text = merged,
-                        reasoningSummary = m.reasoningSummary + reasoningSummary,
+                        reasoningSummary =
+                            if (isFocusItem && reasoningSummary.isNotEmpty()) {
+                                reasoningSummary
+                            } else {
+                                m.reasoningSummary + reasoningSummary
+                            },
                         reasoningSummaryFinal = m.reasoningSummaryFinal || summaryFinal,
                         isStreaming = false,
                         turnId = turnId ?: m.turnId,
                         itemId = itemId ?: m.itemId,
                     )
+                list[idx] = updated
+                if (isFocusItem && (merged != m.text || updated.reasoningSummary != m.reasoningSummary)) {
+                    val resolvedTurnId = updated.turnId
+                    val targetIdx =
+                        if (!resolvedTurnId.isNullOrBlank()) {
+                            list.indexOfLast { it.turnId == resolvedTurnId }.takeIf { it > idx } ?: -1
+                        } else {
+                            -1
+                        }
+                    if (targetIdx > idx) {
+                        list.removeAt(idx)
+                        list.add(targetIdx, updated.copy(createdAt = Instant.now()))
+                    }
+                }
+                val finalIdx =
+                    if (isFocusItem) list.indexOfFirst { it.id == updated.id }.takeIf { it >= 0 } ?: idx else idx
                 pruneDuplicateFileChangeRows(
                     list,
-                    idx,
+                    finalIdx,
                     turnId,
                     fileChangePathKeys,
                     isStructuredFileChangeSnapshot(finalText),
                 )
-                pruneDuplicateCommandExecutionRows(list, idx, turnId, finalText)
+                pruneDuplicateCommandExecutionRows(list, finalIdx, turnId, finalText)
             } else {
                 list.add(
                     CodexMessage(
@@ -610,7 +655,7 @@ internal class MessageTimelineStore(
                         message.kind == CodexMessageKind.plan &&
                         (
                             (itemId != null && message.itemId == itemId) ||
-                                (itemId == null && turnId != null && message.turnId == turnId)
+                                (turnId != null && message.turnId == turnId && (itemId == null || message.itemId == null))
                         )
                 }
 
@@ -939,6 +984,7 @@ internal class MessageTimelineStore(
                     list.indexOfLast { candidate ->
                         candidate.role == CodexMessageRole.assistant &&
                             candidate.kind == CodexMessageKind.chat &&
+                            !hasDistinctAuthoritativeItemIds(candidate.itemId, resolvedItemId) &&
                             normalizedMessageText(candidate.text) == normalizedFinalText &&
                             (
                                 candidate.isStreaming ||
@@ -1299,8 +1345,17 @@ internal class MessageTimelineStore(
             }
             if (existingIdx >= 0) {
                 val existing = list[existingIdx]
+                val nextText =
+                    if (existing.text.isBlank() && existing.attachments.isNotEmpty() && t == "Image attachment" && attachments.isEmpty()) {
+                        existing.text
+                    } else if (existing.text.isBlank() && t.isNotBlank()) {
+                        t
+                    } else {
+                        existing.text
+                    }
                 val next =
                     existing.copy(
+                        text = nextText,
                         itemId = if (itemId == "$turnId:input") existing.itemId ?: itemId else itemId ?: existing.itemId,
                         userMirrorId = mirrorId ?: existing.userMirrorId,
                         deliveryState = CodexMessageDeliveryState.confirmed,
@@ -1828,6 +1883,7 @@ internal class MessageTimelineStore(
                         m.kind == CodexMessageKind.fileChange &&
                         (m.isStreaming || allowCompletedFileChange) &&
                         (m.turnId == turnId || m.turnId == null) &&
+                        !hasDistinctAuthoritativeItemIds(m.itemId, itemId) &&
                         normalizedFileChangePathKeys(m.text).any { it in fileChangePathKeys }
                 }
             if (pathMatch >= 0) return pathMatch
@@ -1852,6 +1908,7 @@ internal class MessageTimelineStore(
                         m.role == CodexMessageRole.system &&
                             m.kind == CodexMessageKind.fileChange &&
                             (m.turnId == turnId || m.turnId == null) &&
+                            !hasDistinctAuthoritativeItemIds(m.itemId, itemId) &&
                             normalizedFileChangePathKeys(m.text).any { it in fileChangePathKeys }
                     }
                 if (pathMatch >= 0) return pathMatch
@@ -1864,7 +1921,7 @@ internal class MessageTimelineStore(
                 } ?: -1
             } else if (isAuthoritativeFileChangeSnapshot) {
                 val unique = uniqueFileChangeIndexForTurn(list, turnId, allowsTurnlessFallback = true)
-                if (unique >= 0) return unique
+                if (unique >= 0 && !hasDistinctAuthoritativeItemIds(list[unique].itemId, itemId)) return unique
             }
         }
 
@@ -1876,6 +1933,7 @@ internal class MessageTimelineStore(
                         m.role == CodexMessageRole.system &&
                             m.kind == CodexMessageKind.commandExecution &&
                             m.turnId == turnId &&
+                            !hasDistinctAuthoritativeItemIds(m.itemId, itemId) &&
                             normalizedCommandExecutionPreviewKey(m.text) == incomingCommandKey
                     }
                 if (commandMatch >= 0) return commandMatch
@@ -1901,9 +1959,11 @@ internal class MessageTimelineStore(
     ) {
         if (turnId.isNullOrBlank() || keepIndex !in list.indices) return
         val keepId = list[keepIndex].id
+        val keepItemId = list[keepIndex].itemId
         val commandKey = normalizedCommandExecutionPreviewKey(finalText) ?: return
         list.removeAll { candidate ->
             candidate.id != keepId &&
+                !hasDistinctAuthoritativeItemIds(keepItemId, candidate.itemId) &&
                 candidate.role == CodexMessageRole.system &&
                 candidate.kind == CodexMessageKind.commandExecution &&
                 candidate.turnId == turnId &&
@@ -1950,9 +2010,11 @@ internal class MessageTimelineStore(
     ) {
         if (turnId.isNullOrBlank() || keepIndex !in list.indices) return
         val keepId = list[keepIndex].id
+        val keepItemId = list[keepIndex].itemId
         val keepText = list[keepIndex].text.trim()
         list.removeAll { candidate ->
             if (candidate.id == keepId ||
+                hasDistinctAuthoritativeItemIds(keepItemId, candidate.itemId) ||
                 candidate.role != CodexMessageRole.system ||
                 candidate.kind != CodexMessageKind.fileChange
             ) {

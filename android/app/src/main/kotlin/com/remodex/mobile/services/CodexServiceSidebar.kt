@@ -33,19 +33,38 @@ internal suspend fun CodexService.setCodexThreadPinned(threadId: String, deviceI
 internal fun CodexService.handleSidebarNotification(method: String, params: JSONValue?) {
     val row = params?.objectValue ?: return
     when (method) {
+        "thread/status/changed" -> {
+            val id = row["threadId"]?.stringValue ?: return
+            if (id.startsWith("antigravity:") && ThreadRuntimeStatus.decode(row["status"]) == ThreadRuntimeStatus.NotLoaded) {
+                // Loss of desktop observation clears only its running indicator.
+                // It must not complete messages or a phone-owned turn.
+                noteProtectedRunningFallback(id, false)
+            }
+        }
         "thread/readState/changed" -> {
             val id = row["threadId"]?.stringValue ?: error("Read state notification missing threadId")
             val receipt = CodexThreadReadState.decode(row["readState"])
                 ?: error("Read state notification missing receipt")
             codexSidebar.receipt(resolvedMacScopedPersistenceDeviceId(), id, receipt)
         }
-        "thread/section/changed" -> {
-            codexSidebar.sectionsChanged()
+        "thread/section/changed", "thread/recency/changed" -> {
+            if (method == "thread/section/changed") codexSidebar.sectionsChanged()
             scope.launch {
                 try { refreshThreadsInternal() }
                 catch (cancelled: CancellationException) { throw cancelled }
-                catch (failure: Exception) { android.util.Log.e("RemodexSidebar", "operation=section-change stage=refresh", failure) }
+                catch (failure: Exception) { android.util.Log.e("RemodexSidebar", "operation=$method stage=refresh", failure) }
             }
         }
+    }
+}
+
+// Only explicit selection records a visit; background history loads must not reorder recents.
+internal suspend fun CodexService.recordAntigravityVisit(threadId: String) {
+    try {
+        sendRequestImpl("remodex/antigravity/thread/visit", JSONValue.Obj(mapOf("threadId" to JSONValue.Str(threadId))))
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        android.util.Log.e("RemodexSidebar", "operation=agy-visit stage=record threadId=$threadId", failure)
     }
 }

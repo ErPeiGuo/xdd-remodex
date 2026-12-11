@@ -15,7 +15,7 @@ sealed class ConnectionState {
     ) : ConnectionState()
 }
 
-internal class RelaySocketClosed(val code: Int, reason: String) :
+internal class RelaySocketClosed(val code: Int, val reason: String) :
     java.io.IOException("WebSocket closed ($code): $reason")
 
 // Relay close codes for an unavailable room or a mobile send during bridge absence.

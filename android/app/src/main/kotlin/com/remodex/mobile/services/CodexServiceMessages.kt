@@ -208,9 +208,22 @@ internal fun CodexService.dispatchIncomingRpc(message: RPCMessage) {
         if (method == "thread/queue/changed") refreshTurnQueue()
         if (method == "thread/status/changed") {
             val params = message.params?.objectValue
-            val threadId = params?.get("threadId")?.stringValue
+            val threadId = params?.get("threadId")?.stringValue?.trim()?.takeIf { it.isNotEmpty() }
             val waiting = params?.get("status")?.objectValue?.get("activeFlags")?.arrayValue?.any { it.stringValue == "waitingOnUserInput" } == true
-            if (threadId != null) _threads.value = _threads.value.map { if (it.id == threadId) it.copy(waitingOnUserInput = waiting) else it }
+            val decodedStatus = com.remodex.mobile.core.model.ThreadRuntimeStatus.decode(params?.get("status"))
+            if (threadId != null) {
+                _threads.value = _threads.value.map {
+                    if (it.id == threadId) it.copy(
+                        waitingOnUserInput = waiting,
+                        runtimeStatus = decodedStatus ?: it.runtimeStatus,
+                    ) else it
+                }
+                if (threadId != _activeThreadId.value) {
+                    hydratedThreadIds.remove(threadId)
+                } else if (threadId.startsWith("antigravity:") && decodedStatus == com.remodex.mobile.core.model.ThreadRuntimeStatus.Idle) {
+                    scheduleAuthoritativeAntigravityCatchUp(threadId)
+                }
+            }
         }
         if (method == "thread/closed" || method == "thread/deleted" || method == "thread/archived") {
             message.params?.objectValue?.get("threadId")?.stringValue?.let { id ->

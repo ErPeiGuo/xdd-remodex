@@ -85,6 +85,9 @@ internal suspend fun CodexService.connectImpl(
     scope.launch(Dispatchers.IO) {
         runCatching { refreshRateLimitsInternal() }
     }
+    scope.launch(Dispatchers.IO) {
+        runCatching { refreshAntigravityAccountInternal(force = false) }
+    }
     _activeThreadId.value?.let { activeId ->
         scope.launch(Dispatchers.IO) {
             catchUpThreadAfterSelectionOrReconnect(activeId)
@@ -117,7 +120,17 @@ internal suspend fun CodexService.setActiveThreadIdImpl(threadId: String?) {
     syncActiveThreadRuntimeSelection()
     persistActiveThreadId(id)
     if (id != null && sessionReady) {
+        val generation = connectionGeneration
+        val deviceId = resolvedMacScopedPersistenceDeviceId()
+        if (id.startsWith("antigravity:")) {
+            scope.launch(Dispatchers.IO) {
+                if (generation == connectionGeneration && deviceId == resolvedMacScopedPersistenceDeviceId()) {
+                    recordAntigravityVisit(id)
+                }
+            }
+        }
         scope.launch(Dispatchers.IO) {
+            if (generation != connectionGeneration || deviceId != resolvedMacScopedPersistenceDeviceId()) return@launch
             catchUpThreadAfterSelectionOrReconnect(id)
         }
     }

@@ -43,13 +43,14 @@ internal suspend fun readInitialThreadRpc(
 /** Skip invisible-only pages, with a strict bound; never scan an entire conversation on open. */
 internal suspend fun fetchRecentThreadHistory(
     threadId: String,
+    forceRefresh: Boolean = false,
     request: suspend (String, JSONValue.Obj) -> RPCMessage,
 ): ThreadHistoryPage {
     var page = try {
-        fetchThreadItemPage(threadId, null, request)
+        fetchThreadItemPage(threadId, null, forceRefresh = forceRefresh, request = request)
     } catch (error: CodexServiceError.RpcFailure) {
         if (!isUnsupportedItemPagination(error)) throw error
-        fetchThreadHistoryPage(threadId, null, request = request)
+        fetchThreadHistoryPage(threadId, null, forceRefresh = forceRefresh, request = request)
     }
     var loadedPages = 1
     val visited = mutableSetOf<JSONValue>()
@@ -58,7 +59,7 @@ internal suspend fun fetchRecentThreadHistory(
             .none { it.kind != com.remodex.mobile.core.model.CodexMessageKind.thinking }) {
         val cursor = page.nextCursor!!
         if (!visited.add(cursor)) throw CodexServiceError.InvalidResponse("Initial item pagination repeated a cursor")
-        val older = fetchThreadItemPage(threadId, cursor, request)
+        val older = fetchThreadItemPage(threadId, cursor, request = request)
         page = older.copy(turns = older.turns + page.turns)
         loadedPages++
     }
@@ -78,12 +79,15 @@ internal fun isUnsupportedItemPagination(error: CodexServiceError.RpcFailure): B
 internal suspend fun fetchThreadItemPage(
     threadId: String,
     cursor: JSONValue?,
+    forceRefresh: Boolean = false,
     request: suspend (String, JSONValue.Obj) -> RPCMessage,
 ): ThreadHistoryPage {
+    val pageLimit = if (threadId.startsWith("antigravity:")) 120L else 30L
     val params = JSONValue.Obj(buildMap {
         put("threadId", JSONValue.Str(threadId))
-        put("limit", JSONValue.NumLong(30))
+        put("limit", JSONValue.NumLong(pageLimit))
         put("sortDirection", JSONValue.Str("desc"))
+        if (forceRefresh && threadId.startsWith("antigravity:")) put("forceRefresh", JSONValue.Bool(true))
         cursor?.takeUnless { it == JSONValue.Null }?.let { put("cursor", it) }
     })
     val result = request("thread/items/list", params).result as? JSONValue.Obj
@@ -117,12 +121,14 @@ internal suspend fun fetchThreadItemPage(
 
 internal suspend fun fetchThreadMetadata(
     threadId: String,
+    forceRefresh: Boolean = false,
     request: suspend (String, JSONValue.Obj) -> RPCMessage,
 ): JSONValue.Obj {
-    val response = request("thread/read", JSONValue.Obj(mapOf(
-        "threadId" to JSONValue.Str(threadId),
-        "includeTurns" to JSONValue.Bool(false),
-    )))
+    val response = request("thread/read", JSONValue.Obj(buildMap {
+        put("threadId", JSONValue.Str(threadId))
+        put("includeTurns", JSONValue.Bool(false))
+        if (forceRefresh && threadId.startsWith("antigravity:")) put("forceRefresh", JSONValue.Bool(true))
+    }))
     return (response.result as? JSONValue.Obj)?.map?.get("thread") as? JSONValue.Obj
         ?: throw CodexServiceError.InvalidResponse("thread/read metadata missing thread object")
 }
@@ -132,6 +138,7 @@ internal suspend fun fetchThreadHistoryPage(
     cursor: JSONValue?,
     limit: Int = 5,
     itemsView: String = "full",
+    forceRefresh: Boolean = false,
     request: suspend (String, JSONValue.Obj) -> RPCMessage,
 ): ThreadHistoryPage {
     val params = buildMap {
@@ -139,6 +146,7 @@ internal suspend fun fetchThreadHistoryPage(
         put("limit", JSONValue.NumLong(limit.toLong()))
         put("sortDirection", JSONValue.Str("desc"))
         put("itemsView", JSONValue.Str(itemsView))
+        if (forceRefresh && threadId.startsWith("antigravity:")) put("forceRefresh", JSONValue.Bool(true))
         cursor?.takeUnless { it == JSONValue.Null }?.let { put("cursor", it) }
     }
     val result = request("thread/turns/list", JSONValue.Obj(params)).result as? JSONValue.Obj

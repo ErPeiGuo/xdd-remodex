@@ -47,6 +47,18 @@ internal class TimelineMarkdownCache(private val maxEntries: Int = 256, private 
 
 internal val timelineMarkdownCache = TimelineMarkdownCache()
 
+/** Parses an ephemeral live streaming prefix without evicting settled entries from [timelineMarkdownCache]. */
+internal suspend fun parseEphemeralMarkdown(text: String): State {
+    timelineMarkdownCache.peek(text)?.let { return it }
+    val parsed = withContext(Dispatchers.Default) {
+        parseMarkdownFlow(text).first { it !is State.Loading }
+    }
+    if (parsed is State.Error && parsed.result is CancellationException) {
+        throw parsed.result
+    }
+    return parsed
+}
+
 /** Settled rows are ready before insertion, so their first measurement has their text height. */
 internal suspend fun prepareTimelineMarkdown(presentation: TimelinePresentation, previous: TimelinePresentation? = null) {
     val previousItems = previous?.items?.associateBy { it.stableKey }.orEmpty()
@@ -75,8 +87,11 @@ internal suspend fun prepareTimelineItemMarkdown(item: TimelineListItem, activit
 @Composable
 internal fun rememberCachedMarkdown(text: String): State {
     val current by rememberUpdatedState(text)
+    val ephemeral by rememberUpdatedState(LocalEphemeralMarkdownStream.current)
     val state by produceState<State>(timelineMarkdownCache.peek(text) ?: State.Loading()) {
-        snapshotFlow { current }.conflate().collect { value = timelineMarkdownCache.get(it) }
+        snapshotFlow { current to ephemeral }.conflate().collect { (nextText, isEphemeral) ->
+            value = if (isEphemeral) parseEphemeralMarkdown(nextText) else timelineMarkdownCache.get(nextText)
+        }
     }
     return timelineMarkdownCache.peek(text) ?: state
 }

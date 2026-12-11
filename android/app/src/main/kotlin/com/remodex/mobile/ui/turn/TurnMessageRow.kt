@@ -16,6 +16,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -212,30 +213,54 @@ fun TurnMessageRow(
                         )
                     }
                     CodexMessageKind.plan -> {
-                        PlanMarkdownPreview(
-                            message = message,
-                            contentColor = onBubble,
-                            onSeeMore = onOpenPlanDetails?.let { open -> { open(message) } },
-                            onApplyPlan = onApplyPlan?.let { apply -> { apply(message) } },
-                            canApplyPlan = canApplyPlan,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
+                        val agySteps = message.planState?.steps.orEmpty()
+                        if (message.threadId.startsWith("antigravity:") && agySteps.isNotEmpty()) {
+                            AntigravityStepsCard(
+                                steps = agySteps,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        } else {
+                            PlanMarkdownPreview(
+                                message = message,
+                                contentColor = onBubble,
+                                onSeeMore = onOpenPlanDetails?.let { open -> { open(message) } },
+                                onApplyPlan = onApplyPlan?.let { apply -> { apply(message) } },
+                                canApplyPlan = canApplyPlan,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
                     }
                     else -> {
-                        if (cappedBody.text.isNotEmpty()) {
-                            if (shouldRenderMarkdownBody(message)) {
-                                TurnRichMarkdownBody(
-                                    markdown = cappedBody.text,
-                                    contentColor = onBubble,
-                                    modifier = bodyModifier,
-                                    keyPrefix = message.id,
-                                    linkColor = markdownLinkColor,
-                                    fitProse = fitProse,
-                                    assistantProse = message.role == CodexMessageRole.assistant && message.kind == CodexMessageKind.chat,
+                        val isAssistantChat =
+                            message.role == CodexMessageRole.assistant && message.kind == CodexMessageKind.chat
+                        val (displayedBodyText, isCatchingUp) =
+                            if (isAssistantChat) {
+                                rememberSmoothedAssistantBody(
+                                    messageId = message.id,
+                                    targetText = cappedBody.text,
+                                    isStreaming = message.isStreaming,
                                 )
                             } else {
+                                cappedBody.text to false
+                            }
+                        if (displayedBodyText.isNotEmpty()) {
+                            if (shouldRenderMarkdownBody(message)) {
+                                CompositionLocalProvider(
+                                    LocalEphemeralMarkdownStream provides (isCatchingUp || message.isStreaming),
+                                ) {
+                                    TurnRichMarkdownBody(
+                                        markdown = displayedBodyText,
+                                        contentColor = onBubble,
+                                        modifier = bodyModifier,
+                                        keyPrefix = message.id,
+                                        linkColor = markdownLinkColor,
+                                        fitProse = fitProse,
+                                        assistantProse = isAssistantChat,
+                                    )
+                                }
+                            } else {
                                 Text(
-                                    text = cappedBody.text,
+                                    text = displayedBodyText,
                                     style =
                                         if (message.role == CodexMessageRole.system && message.kind == CodexMessageKind.thinking) {
                                             MaterialTheme.typography.bodySmall
@@ -246,7 +271,7 @@ fun TurnMessageRow(
                                     modifier = bodyModifier,
                                 )
                             }
-                            if (cappedBody.truncated && onOpenFullMessage != null) {
+                            if (cappedBody.truncated && !isCatchingUp && onOpenFullMessage != null) {
                                 TextButton(onClick = { onOpenFullMessage(message) }) {
                                     Text(stringResource(R.string.turn_message_see_more))
                                 }
@@ -273,10 +298,10 @@ fun TurnMessageRow(
                                 modifier = Modifier.fillMaxWidth(),
                             )
                         }
-                        if (message.role == CodexMessageRole.assistant && message.kind == CodexMessageKind.chat) {
+                        if (isAssistantChat) {
                             TurnSearchCitationAccessory(
                                 markdown = bodyMarkdown,
-                                isStreaming = message.isStreaming,
+                                isStreaming = message.isStreaming || isCatchingUp,
                                 modifier = Modifier.fillMaxWidth(),
                                 onExpand = {
                                     missionScope.launch {
@@ -398,7 +423,7 @@ private fun capTextForTimeline(
         } else {
             byLines
         }
-    return CappedTimelineBody(text = clipped.trimEnd() + "\n...", truncated = true)
+    return CappedTimelineBody(text = clipped.trimEnd(), truncated = true)
 }
 
 @Composable
@@ -533,27 +558,13 @@ private fun timelineBodyText(
     return when (message.kind) {
         CodexMessageKind.chat ->
             when {
-                raw.isEmpty() && (message.attachments.isNotEmpty() || message.structuredUserInputRequest != null) -> ""
-                raw.isNotEmpty() ->
-                    if (message.isStreaming) {
-                        "$raw ..."
-                    } else {
-                        raw
-                    }
-                message.isStreaming -> stringResource(R.string.turn_message_streaming_placeholder)
-                else -> stringResource(R.string.turn_message_empty_placeholder)
+                raw.isNotEmpty() -> raw
+                else -> ""
             }
         CodexMessageKind.thinking ->
             when {
-                skipThinkingHeadline && raw.isNotEmpty() ->
-                    if (message.isStreaming) {
-                        "$raw ..."
-                    } else {
-                        raw
-                    }
-                skipThinkingHeadline && message.isStreaming ->
-                    stringResource(R.string.turn_message_streaming_placeholder)
-                skipThinkingHeadline -> stringResource(R.string.turn_message_empty_placeholder)
+                skipThinkingHeadline && raw.isNotEmpty() -> raw
+                skipThinkingHeadline -> ""
                 raw.isNotEmpty() -> stringResource(R.string.turn_message_thinking_with_text, raw)
                 else -> stringResource(R.string.turn_message_thinking)
             }
@@ -562,14 +573,8 @@ private fun timelineBodyText(
         CodexMessageKind.plan,
         ->
             when {
-                raw.isNotEmpty() ->
-                    if (message.isStreaming) {
-                        "$raw ..."
-                    } else {
-                        raw
-                    }
-                message.isStreaming -> stringResource(R.string.turn_message_streaming_placeholder)
-                else -> stringResource(R.string.turn_message_empty_placeholder)
+                raw.isNotEmpty() -> raw
+                else -> ""
             }
         CodexMessageKind.subagentAction,
         CodexMessageKind.userInputPrompt,

@@ -516,3 +516,192 @@ fix171 将内存行的已用量和系统可用总量固定为 GiB，保留一位
 - 现有问题：后台补缺口和寻找正文可无限分页；仅限制渲染数量，历史数据仍累积；已有本地内容也会继续请求远端。
 - 处理：保留原 M3 历史入口与滚动锚点；补页预算、近期缓存预算及阅读窗口租约，实际策略见 `docs/android-history-cache.md`。不增加弹层，不改草稿与输入控件。
 - 验证：专项 JVM 回归已通过；完整 release 单测、发布 lint 与打包结果见 `.local/validation/fix184-history/`。真机帧率、峰值内存及 TalkBack 本批尚未验证，不以 JVM 测试代替。
+
+
+## Antigravity 首版接入（2026-12-07）
+
+- 界面 → 复用原生模型 ListItem 与来源分组标题，新建草稿可选 Codex／Antigravity；已有会话限制为同来源模型。侧栏和模型按钮只加小图标，AGY 模型按钮不叠加 Codex Auto／Fast 文案。账号页使用 FilterChip 切换来源，AGY 额度用原生 Card／LinearProgressIndicator 展示；AGY 聊天的额度弹层也仅查询 AGY，不显示 Codex 额度。
+- 状态 → AGY 不继承 Codex 自动批准；保留逐次审批与停止。首版禁用 AGY 排队、编辑重发、分叉及 Plan 操作，后台仍明确拒绝未支持方法。连接／主机变化取消旧的查询，未知额度不显示为零；模型目录错误在选择弹层展示。继续使用现有草稿、附件、历史滚动、主题和字体体系。
+- 构建／依赖 → 未调整 Gradle、JDK、Kotlin、M3 或资源限制；未新增 Android 依赖。Android Release 编译、完整 Release 单测（1142 项，1 项原有跳过，无失败）及 lintVitalRelease 通过；最后额度入口分流后再跑同组检查，结果记录于 `.local/antigravity-poc/android-check-usage.log`。
+- 服务端 → AGY 专项 21 项通过；Bridge 路由集成 10 项通过，含来源隔离、审批重发、混合列表、诊断链；服务端 Node 全量串行 1063 项（1054 通过、9 跳过）、授权 Python 83 项和 relay 51 项通过。默认环境首次被继承的 19094 端口冲突拦住；去掉该测试环境变量后并行回归有 1 项旧历史监听时序断言失败，串行重跑通过，原始日志均保留。
+- 真实验证 → CLI 1.5.25 的新适配器读取 20 模型／两组额度，真实 Gemini 对话、进程重启后上下文延续、历史分页和逐次批准无副作用 printf 命令均成功。测试在独立工作目录与私有状态目录运行。
+- 待验收 → 未覆盖安装设备／发布 APK；实体手机配对与完整在线流程、浅深色／大字体／TalkBack、滚动帧率和真实图片输入尚未验证，不能以编译、JVM 或模拟协议测试替代。未重启现有服务。
+
+
+### fix186 发布追加验收（2026-12-07）
+
+- 按用户“加到更新”指令递增到 `0.1.7-ws-fix186`／203，更新中英文应用内更新说明，未调整 Compose 布局或控件。
+- 显式配置跨语言测试 Node 路径后，Release 1142 项测试全通过、零跳过；发布 lint、签名与压缩 Release 打包通过。APK 通过已有发布脚本加入本机更新渠道，三个实际下载入口的版本／完整 APK 哈希一致。
+- 桥接以独立部署目录更新并启用 AGY，服务环境下真实额度读取与重连通过；备份旧部署入口并提供仅回退启动配置的脚本。未推送 Git、未发布 GitHub Release、未自动覆盖安装设备。真机、TalkBack、大字体及图片输入的待验收项仍保留。
+
+### fix187：会话首页显示 AGY（2026-12-07）
+
+- 问题 → 用户确认 AGY 在项目会话页可见、首页不可见。首页一旦有 Codex 最近使用记录，就不再展示按更新时间排序的其他会话；AGY 没有 Codex 的访问时间，因此被遗漏。
+- 界面／控件 → 复用现有「最近更新」分组、会话行、小图标及主题字体，不新增 AI 来源长标签。保留 Codex 最近使用的原生顺序，将未出现在运行中／置顶／最近使用的 AGY、OpenCode 会话按更新日期显示；项目归组保持原样。
+- 回归 → 新增混合来源首页、同名不同项目、分组不重复和无原生最近使用时回退的 JVM 用例。Release 1144 项单测全通过、零跳过，发布 lint、压缩签名打包通过；已发布 fix187／204，局域网中继、下载服务和外网中继的完整 APK 哈希均验证一致。记录在 `.local/validation/fix187-agy-home/`。
+- 依赖／待验收 → 未调整主题控件、Gradle、JDK、依赖或资源限制。实体手机安装后的首页、大字体、浅深色及 TalkBack 尚未验收，不能以 JVM 测试或打包结果替代。
+
+
+### fix188：AGY 共用会话分组（2026-12-07）
+
+- 入口／选择 → 沿用 SidebarScreen 原生运行中、置顶、最近分组与长按置顶菜单、小型来源图标。桌面 owner 提供真实运行状态和使用时间，手机显式访问与置顶保存到服务端；不再为 AGY 追加单独的最近更新区。保留 OpenCode 现有活动兜底，不把更新伪装成访问。
+- 页面验证 → redroid 15（127.0.0.1:5560，720×1600、320dpi）隔离包 com.remodex.mobile.agyhomeqa，真实生产 SidebarScreen 配可控目录，浅色／深色／1.6 字体首屏、滚动检查通过；AGY 在运行中和最近可见，来源仅显示紧凑图标。先复现 fix187 首屏缺失、滚动后才可见的问题。截图与 XML 在 .local/validation/fix188-agy-groups/。
+- 交互边界 → 长按菜单的置顶入口可见；完整置顶／取消置顶手势流程被共享设备其他应用抢占，未完成。相关 RPC、分组、重启持久化、故障诊断和真实目录副本验证通过。一次 QA 启动因进程收到 SIGKILL 超时，后续成功，未更改设备内存配额。未操作其他应用的权限提示。
+- 构建／依赖 → 未调整 Android 工具链、JVM、依赖或资源限制。fix188／205，1146 项 Release 单测零失败零跳过，发布 lint 与压缩签名打包通过，使用现有发布脚本加入更新。完整 lint 未重跑，不能写为全量 lint 通过。
+- 待验收 → 实体手机更新后的联机操作、TalkBack 实际朗读与焦点、Release 聊天流式滚动未测；不以协议测试、XML 语义或 debug QA 截图代替。
+
+### fix190：全应用 Codex 与 Antigravity 额度与信息隔离展示（2026-12-07）
+
+- 入口／选择 → 新增仓储级 `AntigravityAccountSnapshot`（连接后自动读取、重连清空、30s 冷却与手动刷新）。对话顶栏圆环（`WeeklyQuotaMoreMenu`）与会话信息面板（`SessionInfoOverview`）按当前会话来源区分：AGY 会话按模型组匹配 Gemini / Claude&GPT 周限与 5 小时额度，Codex 保持周限与上下文窗口；任务/侧栏菜单同时列出 Codex 与 Antigravity 额度行；用量底部弹层（`ThreadUsageStatusBottomSheet`）使用原生 M3 `FilterChip` 切换 Codex / Antigravity；输入栏紧凑用量条（`TurnComposerUsageStrip`）与设置首页账号卡（`CurrentAccountCard`）沿用原生 `Surface`、`LinearProgressIndicator`、`RemainingQuotaBar` 同时展示两套额度；输入提示与授权兜底文案按来源区分。
+- 构建／依赖 → 未调整 Android 工具链、JDK、依赖或资源限制。fix190／207，1153 项 Release 单测全通过（含新增 `AntigravityAccountSnapshot` 模型组/兜底测试与 `AntigravityInterruptTurnTest`），`lintVitalRelease` 与压缩签名打包通过；未重跑完整 lint。
+- 待验收 → 实体手机更新后的浅色／深色／大字体样式、TalkBack 焦点与朗读、以及真实手机点击停止桌面任务与双额度刷新待设备验收。
+
+### fix193：输入栏模型芯片去冗余图标与放宽显示（2026-12-08）
+
+- 入口／选择 → 沿用输入栏原生 M3 `AssistChip`（`UnifiedComposerModelRuntimeChip`），移除 Antigravity 左侧冗余星星图标（仅保留 Codex Fast 模式闪电图标），并将芯片最大宽度从 `152.dp` 适度放宽至 `228.dp`（保留 `Modifier.weight(1f, fill = false)` 与 `TextOverflow.Ellipsis` 以兼容窄屏与 Plan 徽章），使 `Gemini 4 Neon (High)` 等模型名完整可见。
+- 构建／依赖 → 未调整 Android 工具链、JVM、依赖或资源限制。配合桥接侧 AGY 延迟优化（`stepPollIntervalMs` 降至 350ms、桌面 HTTP 历史同步、模型配置 60s 缓存、桌面会话设置免起子进程）一起发布 `fix193`／210。
+- 待验收 → 实体手机窄屏、大字体与浅深色下的模型芯片显示及流式延迟体感待确认。
+
+### fix195：设置首页双账号卡独立点击与完整额度信息（2026-12-08）
+
+- 入口／选择 → 将设置首页 `CurrentAccountCard` 拆分为 Codex 与 Antigravity 两个独立可点击区块（均保留原生 `clickable` 触控区、独立右侧箭头与对称排版），点 Codex 进入账号页 Codex 标签、点 Antigravity 直接进入 Antigravity 标签；移除 AGY 副标题单行裁切并新增分模型组摘要行（如 `Gemini 94% (5h 79%) · Claude and GPT 100% (5h 100%)`），同时修复 `SettingsScreen` 用量弹层初始来源绑定。
+- 构建／依赖 → 未调整 Android 工具链、JVM、依赖或资源限制。配合桥接侧 `lsVersion` 精准对齐与会话级并行交接一起发布 `fix195`／212。
+- 待验收 → 实体手机浅深色、大字体下设置首页双区块点击分流与多行摘要展示待实测。
+
+### fix196：Antigravity 账号与额度页 M3E 卡片化与分段切换（2026-12-08）
+
+- 入口／选择 → 新增 `AccountProviderSegmentedBar`（基于原生 M3 `SingleChoiceSegmentedButtonRow` + `SegmentedButton`，复用 `GitRepoDiffBottomSheet` 约定，在设置页使用 `surface`、在底部弹层使用 `surfaceContainerLow` 作为非选中底色），替换设置账号页与用量底部弹层（`ThreadUsageStatusBottomSheet`）中散落在底色上的 `FilterChip`。重写 `AntigravityAccountSection`：账号身份、订阅档位徽章（`surfaceContainerHigh`）、最后读取时间与离线/未启用提示收拢进 `MaterialTheme.shapes.extraLarge` 概览卡片；错误信息收入 `errorContainer`/`onErrorContainer` 圆角卡片；各模型组使用 `RoundedCornerShape(20.dp)` 卡片、分组标题、复用 `RemainingQuotaBar`、`usage_quota_remaining` 配色与 `quotaCountdownText` + `formatUsageCalendarTime` 重置倒计时。设置账号页顶栏刷新按钮与用量底部弹层顶栏同步接管 Antigravity 刷新，移除裸露的标题行与文本按钮。
+- 构建／依赖 → 未调整 Android 工具链、JVM、依赖或资源限制。`fix196`／213，1154 项 Release 单测（含跨语言 Node 联测）全通过、零失败零跳过，`lintVitalRelease`、R8 压缩与签名打包通过；未重跑完整 lint。
+- 待验收 → 实体手机浅深色、1.5–1.6 倍大字体、系统动态色/自选种子色及 TalkBack 下设置账号页与用量底部弹层的 Codex / Antigravity 切换与卡片对比度待设备实测。
+
+### fix197：Codex / Antigravity 无边框滑动胶囊切换栏美化（2026-12-08）
+
+- 入口／选择 → 针对用户在真机反馈 `SingleChoiceSegmentedButtonRow` 外框、中线与勾选图标偏生硬的问题，将 `AccountProviderSegmentedBar` 重构为无边框 `CircleShape` 胶囊底座（设置页 `surface`、底部弹层 `surfaceContainerLow`）+ 弹簧滑动选中药丸（`primary` / `onPrimary`，无硬边框与冗余勾选图标，保留 `selectableGroup` / `Role.Tab` 无障碍语义、`heightIn(min = 40.dp)` 触控高度与 RTL 方向兼容）。
+- 构建／依赖 → 未调整 Android 工具链、JVM、依赖或资源限制。`fix197`／214，Release 1154 项单测（含跨语言 Node 联测）全通过、零失败零跳过，`lintVitalRelease`、R8 压缩、签名与发布校验通过；未重跑完整 lint。
+- 待验收 → 实体手机浅深色、1.5–1.6 倍大字体、系统动态色/自选种子色及 TalkBack 下滑动胶囊切换与对比度待设备实测。
+
+### fix198：Antigravity 原生风格动态步骤卡片（2026-12-08）
+
+- 入口／选择 → 新增 `AntigravityStepsCard`（`Surface` + `RoundedCornerShape(16.dp)` + `surfaceContainerLow` + 浅描边），替代 `TurnMessageRow` 中 AGY 会话的 Codex 黄色 `PlanMarkdownPreview` 卡片，并在 `TurnPlanAccessoryCard.shouldDisplayPlanBarAccessory` 中屏蔽 AGY 会话的「计划」悬浮栏。状态图标与排版对齐 AGY 原生截图：已完成显示细圆勾与降权灰字、进行中显示 2×2 四点顺时针脉冲动效与高亮中粗字、待执行显示细空心圆，每行带合并语义与无障碍状态文案；执行期间按 `turn/plan/updated` 就地更新。
+- 构建／依赖 → 未调整 Android 工具链、JVM、依赖或资源限制。`fix198`／215，同步包含 `AntigravityAccountSnapshot.subscriptionLabel` 去重兜底；Release 1154 项单测（含跨语言 Node 联测）全通过、零失败零跳过，`lintVitalRelease`、R8 压缩与签名发布校验通过；未重跑完整 lint。
+- 待验收 → 实体手机浅深色、大字体与系统关闭动效下步骤卡片动态切换、四点脉冲观感及 TalkBack 朗读待设备实测。
+
+### fix199：Antigravity 执行期工具步骤自动折叠为单一工作详情（2026-12-08）
+
+- 入口／选择 → 调整 `TimelineMessageGrouping.collapseAssistantWorkGroups`：对 `antigravity:` 会话的执行中轮次、流式回复期及无最终文字回复的轮次，复用现有 `AssistantWorkGroup` / `AssistantWorkGroupRow` 将交错出现的 `commandExecution`、`fileChange` 及其连续分组收拢为同一 `groupKey` 的单一「工作详情」入口（随时可点击查看完整命令与编辑文件），同时保持用户消息、`AntigravityStepsCard`、助手文字、图片、交互式问答及底部实时状态条完全可见；Codex 会话分组规则不变。
+- 构建／依赖 → 未调整 Android 工具链、JVM、依赖或资源限制。`fix199`／216，新增 `antigravityActiveTurn_collapsesInterleavedCommandsAndFileChangesIntoSingleWorkGroup` 单测，Release 1155 项单测（含跨语言 Node 联测）全通过、零失败零跳过，`lintVitalRelease`、R8 压缩、签名与发布校验通过；未重跑完整 lint。
+- 待验收 → 实体手机在 AGY 长轮次执行期间核对单行折叠观感、点击展开详情弹层与完成后无闪烁过渡。
+
+### fix200：Antigravity 动态步骤卡片仅在执行期单一展示并自动收起（2026-12-08）
+
+- 入口／选择 → 修复 `MessageTimelineStore.upsertPlanMessage` 在同 `turnId` 下 `itemId` 从空变为非空时重复插卡的问题；在 `TimelineMessageGrouping` 中将 `antigravity:` 会话的 `CodexMessageKind.plan` 移出主消息流，改为在 `TimelinePresentation.activeAntigravitySteps` 中仅于 `running == true` 时提取当前活跃轮次的最新一份步骤，并于 `MessageList` 底部 `transient-activity-status` 中渲染唯一一张 `AntigravityStepsCard`；轮次结束自动消失，不残留多张历史流程卡；Codex 计划卡片保持原样。
+- 构建／依赖 → 未调整 Android 工具链、JVM、依赖或资源限制。`fix200`／217，新增 `antigravityStepsAppearOnceInActiveFooterAndDisappearWhenCompleted` 并更新分组单测，Release 1156 项单测（含跨语言 Node 联测）全通过、零失败零跳过，`lintVitalRelease`、R8 压缩、签名与发布校验通过；未重跑完整 lint。
+- 待验收 → 实体手机在 AGY 执行与完成切换时核对底部单卡就地更新、结束后自动消失与浅深色/大字体表现。
+
+### fix201：修复历史会话初加载停在最顶端与上拉翻页视角锚点定位（2026-12-09）
+
+- 入口／选择 → `TurnConversationPane` 使用 `key(threadId) { rememberLazyListState() }` 隔离不同会话滚动状态，并通过 `shouldPerformInitialTimelineBottomScroll` 确保仅在真实消息行准备完成且非 `seekingContent` 阶段才执行首次滚底并补齐超长末条溢出像素，避免仅因顶部「加载更早」header 或运行态占位提前将列表锁在 index 0；`TimelineHistoryLoading` 扩展 `HistoryViewportAnchor` 保留完整 `messageIds` 列表与首项兜底锚点，修复跨页合组或顶部仅露出 header 时加载更早历史后视角停在最顶端的问题。
+- 构建／依赖 → 未调整 Android 工具链、JVM、依赖或资源限制。`fix201`／218，新增 `initialBottomScrollWaitsForActualTimelineItemsInsteadOfHeaderOnly` 与多消息锚点测试，Release 1157 项单测（含跨语言 Node 联测）全通过、零失败零跳过，`lintVitalRelease`、R8 压缩、签名与发布校验通过；未重跑完整 lint。
+- 待验收 → 实体手机在 AGY 长会话初进加载与连续上拉加载更早历史时核对初始定位与翻页锚定体验。
+
+### fix202：放宽 HTML 预览 WebView 限制并支持工作区相对资源（2026-12-09）
+
+- 入口／选择 → 调整 `InteractivePagePolicy`、`InteractivePageRequestRouter` 与 `InteractivePageDialog`：取消写死的 7 个 CDN 白名单与强制注入的严苛 `Content-Security-Policy`（不再阻断常见公网 CDN、`fetch`/`POST`、`blob:`、`unsafe-eval` 与完整文档结构）；`InteractivePagePolicy.document` 遇到完整 HTML（含 `<!doctype html>` 或 `<html`）原样渲染且移除硬编码外链 `unpkg/lucide`；`FileHtmlPreview` 支持通过工作区文件传输代理同目录相对静态资源（`.css`/`.js`/图片/字体等，阻止 `..` 穿越）；WebView 开启 `domStorageEnabled`、视口自适应、双指缩放、`WebChromeClient` 与外链跳系统浏览器，保留 `allowFileAccess = false`、`allowContentAccess = false` 与本机回环/文件 scheme 拦截底线；失败界面展示具体错误摘要。
+- 构建／依赖 → 未调整 Android 工具链、JVM、依赖或资源限制。`fix202`／219，更新并新增 `InteractivePageReferenceTest` 与 `InteractivePageRequestRouterTest` 用例，Release 1158 项单测（含跨语言 Node 联测）全通过、零失败零跳过，`lintVitalRelease`、R8 压缩、签名与发布校验通过；未重跑完整 lint。
+- 待验收 → 实体手机打开单文件与带相对静态资源/CDN 的 HTML 预览，验证正常渲染、交互、`localStorage`、双指缩放与外链跳转。
+
+### fix203：严格隔离 Antigravity 与 Codex 会话的模型归属与输入标识（2026-12-09）
+
+- 入口／选择 → 修复 `ThreadRuntimeSelection.resolve` / `select` 与 `TurnConversationPaneRuntime.buildRuntimeControlsState`：对已存在会话按 `threadId.startsWith("antigravity:")` 严格过滤可用模型，杜绝 `model == null` 的 AGY 会话回落到全局 Codex 默认模型，同时防止在 AGY 会话内切模型污染 Codex 全局默认；`TurnComposerRuntimeControlsState` 新增显式 `isAntigravity` 标识，`TurnComposerBar` 不再仅依赖已选模型前缀猜测提示文案；桥接端同步从 `metadata.generatorModel` 与默认模型配置补齐缺失的 AGY 会话 `model`。
+- 构建／依赖 → 未调整 Android 工具链、JVM、依赖或资源限制。`fix203`／220，扩充 `AntigravityRuntimeControlsTest` 覆盖跨 provider 隔离断言，Release 1158 项单测（含跨语言 Node 联测）全通过、零失败零跳过，`lintVitalRelease`、R8 压缩、签名与发布校验通过；未重跑完整 lint。
+- 待验收 → 实体手机打开此前 `model == null` 的 AGY 桌面导入会话（如「自定义统计表AI调用」），确认模型栏与输入框均正确显示为 Antigravity 且切换会话不串味。
+
+### fix204：清理对话消息行底部与运行中残留的三个点（2026-12-09）
+
+- 入口／选择 → 清理三处旧版残留：① `TurnMessageRow.timelineBodyText` 移除流式消息正文末尾硬拼的 `" ..."` 及空流式消息回退渲染的 `R.string.turn_message_streaming_placeholder`（`"…"`），底部运行状态统一交由 `TransientActivityStatusRow` 展示；② `TimelineMessageGrouping.toTimelineListItems` 过滤无文本、无附件、无结构化问答的空助手占位消息（同时在 `MessageList` 末条助手消息查找中跳过空占位），保留数据层 `ensureStreamingAssistantPlaceholder` 的 turn 归属吸附但不向 UI 输出空行；③ `TurnMessageRow.capTextForTimeline` 移除 18 行截断末尾额外拼接的独立 `"\n..."` 行（保留下方「查看更多」按钮）；同步在 `TurnComposerBar` 统一 `supportsPlan = !runtimeControls.isAntigravity` 并在桥接 `applyDesktopSteps` 中为已完成的 `PLANNER_RESPONSE` 及时发送 `item/completed`。
+- 构建／依赖 → 未调整 Android 工具链、JVM、依赖或资源限制。`fix204`／221，新增 `settledTimelineMarkdownDoesNotAppendTrailingEllipsisLineWhenTruncated` 与 `toTimelineListItems_omitsEmptyStreamingAssistantPlaceholderRows` 单测，Release 1160 项单测（含跨语言 Node 联测）全通过、零失败零跳过，`lintVitalRelease`、R8 压缩、签名与发布校验通过；AGY 桥接 51 项单测全通过并已热更新重启；未重跑完整 lint。
+- 待验收 → 实体手机验证 AGY / Codex 运行中及已结束的长短回复底部均不再出现孤立的三个点残留。
+
+### fix205：修复带附件输入在手机端重复显示两条的问题（2026-12-09）
+
+- 入口／选择 → 桥接在向 AGY 转发内联图片的同时将原始 `localImage` 上传路径保留用于回显和队列，并从 `step.userInput.media` 提取历史图片；Codex 桌面投影器去重支持剥离 `# Files mentioned by the user:` 包装及无文字纯图片输入；Android 端 `UserChatAttachmentMatcher`、`HistoryMessageMerge` 与 `MessageTimelineStore` 在同 turn 上下文下兼容上传路径、内联 `data:image/`、服务端副本路径、`Image attachment` 占位与桌面附件包装合并。
+- 构建／依赖 → 未调整 Android 工具链、JVM、依赖或资源限制。`fix205`／222，Release 1162 项单测全通过、零失败零跳过，`lintVitalRelease`、R8 压缩、签名与发布校验通过；桥接相关 85 项单测全通过并已热更新；未重跑完整 lint。
+- 待验收 → 实体手机在 AGY 与 Codex 会话分别测试图片、纯图片及文件附件发送，核对时间线仅显示一条。
+
+### fix206：优化 AGY 历史分页粒度、翻页锚定与一键回底（2026-12-09）
+
+- 入口／选择 → 桥接 `antigravity-runtime.js` 对 `thread/items/list` 倒序分页增加最多 3 轮对话与 256 KB 字节预算上限，带 `cursor` 翻旧页直接复用已同步快照避免反复全量重扫；Android 端 `TimelineHistoryLoading` 改为在顶部附近加载间隙轻触后仍执行锚点坐标补偿（`shouldRestoreHistoryAnchor`），对 `antigravity:` 会话将 `olderHistoryRevealStart` 批量收敛到 `24`；`TurnConversationPane` 将渲染窗口状态改为 `remember(threadId)` 并在点击回底按钮时立刻收拢尾窗并滚动到底部溢出对齐。
+- 构建／依赖 → 未调整 Android 工具链、JVM、依赖或资源限制。`fix206`／223，新增 `anchorRestoresWhenStillNearTopEvenIfGestureTickedDuringLoad` 与 AGY 分页单测，Release 1163 项单测全通过、零失败零跳过，`lintVitalRelease`、R8 压缩、签名与发布校验通过；AGY 桥接 54 项单测全通过并已热更新；未重跑完整 lint。
+- 待验收 → 实体手机在超长 AGY 会话验证上拉翻旧页单次加载节奏、加载后画面稳停原位、切回会话默认在底部及一键回底按钮响应。
+
+### fix207：根治断层缓存导致的“历史向下填充”与顶部死循环拉取（2026-12-10）
+
+- 入口／选择 → 修复两处导致历史向视口下方填充、停留在顶部越拉越多的缺陷：① `CodexServiceHistory.syncThreadHistoryInternal` 与 `MessageTimelineStore.replaceDiscontinuousHistory` 在本地旧缓存与服务端最新权威页出现断层时，不再把新页拼在旧缓存末尾并写入 `recentGapCursor`（此前会把后续翻页插在底部 `recentGapAnchor` 前面、即用户当前顶部视口下方，且 `start == 0` 触发 4 页连拉不滚锚点），改为保留本地待发/流式等受保护实时行并用最新权威页重置分页边界，确保后续所有翻页严格在列表最顶部向上追加；② `TimelineHistoryLoading.selectHistoryViewportAnchor` 改为在发起远端翻页前就捕获 `initialAnchor` 并拒绝锚定到 `boundary` 之前新插入的消息，同时 `TurnConversationPane` 增加 `pulledHistoryAtTop` 防止短初始页（一屏以内）在顶部下拉松手或收起输入栏时误把 `shouldAutoFollowBottom` 重置为 `true`。
+- 构建／依赖 → 未调整 Android 工具链、JVM、依赖或资源限制。`fix207`／224，新增 `replaceDiscontinuousHistoryDropsStaleConfirmedCacheAndPrependsOlderPagesUpward` 与 `selectHistoryViewportAnchorIgnoresNewlyPrependedRowsAndKeepsPreLoadAnchor` 单测，Release 1165 项单测（188 套件、含跨语言 Node 联测）全通过、零失败零跳过，`lintVitalRelease`、R8 压缩、签名与发布校验通过；未重跑完整 lint，未做真机实测。
+- 待验收 → 实体手机打开有旧缓存或短初始页的 AGY / Codex 会话，滑到顶部连续下拉加载历史，确认新拉回的历史严格填充在当前阅读位置上方，画面停留在原阅读消息且不再停在顶部无限向下增生。
+
+### fix208：修复 AGY 图片附件发送、历史重复 ID 错乱与手动刷新不重拉（2026-12-10）
+
+- 入口／选择 → 一次修复三处双端问题：① 桥接 `antigravity-native-catalog.js` `sendOwnerMessage` 改用 Antigravity 2.38 `SendUserCascadeMessage` 实际读取的 `media`（`{mimeType, inlineData, description}`）替代已被忽略的旧 `images` 字段，并在 `workspace-handler.js` 为 `remodex/queue/add` 补齐上传图片内联；② 桥接 `antigravity-runtime.js` 停用对桌面确定性步骤执行按类型顺位改写 ID 的 `reconcileHistory`，将 `HISTORY_FORMAT_VERSION` 升至 `6` 并为 `page()` 增加去重兜底、将 `:focus` 移至末尾，消除旧缓存中 18 个重复 `item.id` 引发的错位与游标回跳；③ 打通 Android `refreshConversationInternal` -> `syncThreadHistoryInternal(resetFromServer = true)` -> 桥接 `forceRefresh: true` 全链路：手动点击刷新会话时服务端绕过 2 秒目录节流与 `historyVersion` 缓存重新读取最新步骤，客户端用最新权威页重建本地已确认缓存、重置分页游标并在 `TurnConversationPane` 自动校准渲染窗口。
+- 构建／依赖 → 未调整 Android 工具链、JVM、依赖或资源限制。`fix208`／225，新增桥接 `sendOwnerMessage` `media` 编码及 `forceRefresh` 确定性 ID 单测（桥接 141/141 全通过并已热更新重启，PID `2541731`），新增 Android `forceRefreshFlagIsAttachedOnlyForAntigravityThreads` 单测，Release 1166 项单测（188 套件、含跨语言 Node 联测）全通过、零失败零跳过，`lintVitalRelease`、R8 压缩、签名与发布校验通过；未重跑完整 lint，未做真机实测。
+- 待验收 → 实体手机升级 `fix208` 后验证：① 打开当前会话点击右上角刷新，确认会话内容按最新权威历史整齐重建；② 在 AGY 会话发送截图/图片附件，确认模型端可实际收到图片并识别内容；③ 顶部连续翻页无错位和重复。
+
+### fix209：修复 Antigravity 正式助手回复被折叠进活动详情卡片（2026-12-10）
+
+- 入口／选择 → `TimelineMessageGrouping` 新增 `collapseAntigravitySystemWorkSegments`：对 `antigravity:` 会话不再沿用 Codex 把同 turn 非末条 `assistant` 文本并入 `AssistantWorkGroup` 的规则，改为只按连续段落原地折叠系统工具与思考记录（`role == system`），保留每一条 AGY 正式助手正文在主时间线按原时间顺序直接展示；`AssistantWorkGroup` 增加 `showDuration` 字段使同 turn 多个分段工作组只在最后一段显示整轮耗时；`OlderHistoryProgress` 同步将 AGY 同 turn 更早的助手回复视为可见对话进度不再跳过。
+- 构建／依赖 → 未调整 Android 工具链、JVM、依赖或资源限制。`fix209`／226，新增 `antigravityCompletedTurn_keepsEveryAssistantReplyVisibleAndFoldsOnlySystemWorkSegments` 与 `antigravityEarlierAssistantReplyInSameTurnCountsAsVisibleProgress` 单测，Release 1168 项单测（188 套件、含跨语言 Node 联测）全通过、零失败零跳过，`lintVitalRelease`、R8 压缩、签名与发布校验通过；未重跑完整 lint，未做真机实测。
+- 待验收 → 实体手机升级 `fix209` 后在多段回复的 AGY 会话中确认中间汇报与主回复均直接展示在主时间线、不再被折叠进「活动详情」，工具调用仍紧凑收口。
+
+### fix210：将中继 4004/4002/4003/4000 断线与超时错误映射为准确的本地化提示（2026-12-10）
+
+- 入口／选择 → `TurnConversationPaneRuntime.formatTurnSendError` 按 `cause` 链精确区分 `RelaySocketClosed`（`4004` 桥接暂离/重启、`4002` 会话未在线、`4003` 连接被接管、`4000` 配对参数无效、及其他关闭码）、`CodexServiceError.Disconnected`、`TimeoutException/SocketTimeoutException` 与业务 `RpcFailure`，在 `TurnConversationPane` 与 `RootViewModel` 中展示对应的中英文说明（不再直接向用户暴露 `WebSocket closed (4004): Mac temporarily unavailable`），同时保留 `RelaySocketClosed` 原始消息与堆栈用于诊断日志。
+- 构建／依赖 → 未调整 Android 工具链、JVM、依赖或资源限制。`fix210`／227，新增 `TurnSendErrorFormattingTest` 覆盖各中继关闭码、嵌套 cause 链、未连接、超时及 RPC/未知错误隔离，Release 1170 项单测（189 套件、含跨语言 Node 联测）全通过、零失败零跳过，`lintVitalRelease`、R8 压缩、签名与发布校验通过；未重跑完整 lint，未做真机实测。
+- 待验收 → 实体手机升级 `fix210` 后在桥接重启瞬间发送消息，确认底部显示清晰的中文桥接暂离提示与重试按钮。
+
+### fix211：修复 Antigravity 后台任务与唤醒续跑期间提前结束及跨会话状态追平同期问题（2026-12-10）
+
+- 入口／选择 → 非新 UI 组件变更，属于双端运行时同步与历史追平修复：① 桥接 `antigravity-native-catalog.js` 接入 `/exa.language_server_pb.LanguageServerService/ListBackgroundTasks`，将存在非守护后台任务（`isDaemon !== true`）的 `IDLE` 摘要修正为 `active`（忽略 `isDaemon: true` 常驻服务）；`antigravity-runtime.js`（`HISTORY_FORMAT_VERSION = 7`）增加非终态步骤与规划交接防提前结束拦截、补全 `CORTEX_STEP_TYPE_GENERIC` 中 `metadata.toolCall`（`run_command`/`update_focus`/`update_steps`/工具）及 `taskDetails.progress` 投影、`refreshThreadCatalog` 转 `idle` 前尾帧补读并立即落盘、`finalizedMirrors` 同 `baseOffset` 增量续接与 `finalizedItemIds` 防重放、以及 `page()` 对未建 mirror 活跃会话返回 `inProgress` turn；`thread-activity-projector.js` 放行 `antigravity:` 会话在同 turnId 唤醒续跑时重新激活；② Android `ThreadTurnSnapshot` 解析对象格式 `status: {"type": "active" | "idle" | "notLoaded"}`；`CodexServiceHistory` 在切回 `antigravity:` 会话强制携带 `forceRefresh` 拉取权威历史并在 `itemPage` 仅检视 `metadata` 状态；`CodexService` / `CodexServiceMessages` / `CodexServiceSync` 在完成、`status` 切换及 `updatedAt` 前进时清除非当前会话 hydration 标记并对当前 AGY 会话自动发起权威历史对账。
+- 构建／依赖 → 未调整 Android 工具链、JVM、依赖或资源限制。`fix211`／228，桥接侧 AGY/activity projector/desktop-ipc/bridge 相关 202 项单测全通过、零失败零跳过并已热部署重启 `remodex-test-bridge`（PID `4057930`）；Android 端新增 `ThreadTurnSnapshotTest` 对象状态用例与 `AntigravityHistoryCatchUpTest`，Release 1173 项单测（190 套件、含跨语言 Node 联测）全通过、零失败零跳过，`lintVitalRelease`、R8 压缩与签名打包通过；未重跑完整 lint，未做真机实测。
+- 待验收 → 实体手机升级 `fix211` 后验证：① AGY 执行长时间后台命令或响应式唤醒期间不再提前显示回复完成，并实时可见后台命令进展；② 切换回后台刚更新完的 AGY 会话或停留在当前会话等待长任务完成时，历史与最终回复自动同步到最新状态。
+
+### fix212：修复 Antigravity 存在遗留后台任务时思考摘要与流程卡循环乱闪及一直显示运行中的问题（2026-12-10）
+
+- 入口／选择 → 非新 UI 样式变更，属于双端运行时流同步、任务收敛与时间线展示修复：① 桥接 `antigravity-native-catalog.js` 新增 `filterAwaitedBackgroundTasksForRow` / `resolveRowBackgroundTaskState` 并暴露 `backgroundTaskStepIndices`，自动忽略早于当前 `lastUserInputStepIndex` 或尾部已被超过 15 步后续工作绕过的遗留非守护 `ListBackgroundTasks` 后台任务；② 桥接 `antigravity-runtime.js`（`HISTORY_FORMAT_VERSION = 8`）为镜面引入 `settledStepIndices`、`lastPlanStepIdx`、`lastFocusStepIdx` 与 `settledIdleSignatures`：单轮 `applyDesktopSteps` 扫描中先收敛所有已终态步骤并把 `update_focus` / `update_steps` 合并为最终状态后再广播，彻底消除步骤卡与思考摘要随 350ms 轮询循环重播乱闪；并补充 `hasConcludedAllStepsInSlice` / `isStepBypassedBySubsequentWork`（结合 `CASCADE_RUN_STATUS_IDLE` 与冷启动预检），在出现全完成 4 步 `update_steps` 与终态回复后即使早期命令步骤仍为 `RUNNING` 也能干净收敛到 `idle` / `completed` 且不再反复重启镜面；③ Android `MessageTimelineStore.completeSystemItem` 在更新 `:focus` 时保留最新摘要并在文本/摘要变化时将该项重排到同一 `turnId` 末尾，保证 `ReasoningSummaryRow`（`parts.last()`）运行期底部始终显示最新思考焦点；`CodexServiceHistory.syncThreadHistoryInternal` 在读取到 `antigravity:` 会话服务端状态为 `Idle` 且无本地待发消息时清理遗留运行中与流式标记。
+- 构建／依赖 → 未调整 Android 工具链、JVM、依赖或资源限制。`fix212`／229，桥接侧 `antigravity-native-catalog.test.js`、`antigravity-sync.test.js` 等 9 个相关测试文件共 205 项单测全通过、零失败零跳过，并已热部署重启 `remodex-test-bridge`（PID `31853`）；Android 端新增 `completeSystemItem_movesUpdatedAntigravityFocusToEndOfTurn` 与 `syncThreadHistory_clearsStaleAntigravityRunningStateWhenServerMetadataIsIdle`，Release 1175 项单测（190 套件、含跨语言 Node 联测）全通过、零失败零错误零跳过，`lintVitalRelease`、R8 压缩与签名打包通过（`app-release.apk`，8,546,365 字节）；未重跑完整 lint，未做真机实测。
+- 待验收 → 实体手机升级 `fix212` 后验证：① 打开已完结但存在遗留未回收后台命令的 `CarPlay UI Redesign` 等 AGY 会话，确认自动显示为已完成而非持续「正在运行中」；② 在多阶段工具与频繁 `update_focus` / `update_steps` 并行的 AGY 运行期观察思考摘要与流程卡无乱闪，底部始终稳定显示最新阶段焦点。
+
+### fix213：重构 Antigravity 历史为尾部窗口按需分页与增量同步以大幅提速加载并根除同轮乱序与断层夹心问题（2026-12-10）
+
+- 入口／选择 → 非新 UI 组件变更，属于双端分页加载重构与时间线防错乱修复：① 桥接 `antigravity-runtime.js`（`HISTORY_FORMAT_VERSION = 9`）新增 `projectDesktopStepSlice` 与三模式 `syncHistory`：`thread/read(includeTurns=false)` 等仅元数据读不再全量拉步；首屏 `thread/items/list` 改为仅拉尾部 180 步窗口（跳过跨轮无 `USER_INPUT` 前置孤立片段并用全局确定性 `:step:<idx>` 命名），未变更直接命中缓存，后续追加改为仅拉最新轮尾部增量；向上翻旧页通过 `loadedStartStep` 与 `nextCursor` 按需以 240 步块向前扩窗并在 `page()` 融合活跃 `desktopMirrors`；② Android `HistoryMessageMerge` 与 `MessageTimelineStore` 引入针对 AGY 确定性 `:step:` 步骤 ID 的 `hasDistinctAuthoritativeItemIds` 防同轮重名工具/文件变更/相同回复互相覆写或误删，并在 `HistoryMessageMerge.normalize` 新增 `enforceAntigravityStepOrder` 按 `(turnStep, itemStep, subRank)` 与轮末系统 `maxSystemStepByTurn` 对 `:focus`/`:plan` 做自愈升序重排；③ Android `CodexServiceHistory` 将断层检测从单纯 `previousTail` 比对升级为校验 `existingConfirmedKeys` 与 `oldestPageKey` 衔接性（防止实时流尾部条目掩盖中间断层或连续翻页时误清除旧历史），移除普通切会话时的双重 `forceRefresh = true`，`catchUpThreadAfterSelectionOrReconnect` 优先同步首屏历史页；`CodexServiceConnection` 将 `recordAntigravityVisit` 异步化不再阻塞首屏。
+- 构建／依赖 → 未调整 Android 工具链、JVM、依赖或资源限制。`fix213`／230，桥接侧 9 个 AGY / Bridge 相关核心测试套件 206 项单测全通过、零失败零跳过，并已热部署重启 `remodex-test-bridge`（PID `141239`）；真实线上长会话只读窗口测速验证 `CarPlay UI Redesign`（2,167 步）首屏降至 `84 ms`、`carplya功能开发`（6,228 步）首屏降至 `403 ms`、二次缓存 `19~24 ms`；Android Release 全量 1177 项单测（190 套件、含跨语言 Node 联测）全通过、零失败零错误零跳过，`lintVitalRelease`、R8 压缩与签名打包通过（`app-release.apk`，8,546,365 字节）；未重跑完整 lint，未做真机实测。
+- 待验收 → 实体手机升级 `fix213` 后验证：① 打开 2,000~6,000+ 步长 AGY 会话秒出最近回复，明显提速；② 连续向上滑加载历史直至顶部无新旧夹心倒挂与同轮重复工具缺失；③ 后台长执行后切回与运行期实时同步完整不乱序。
+
+### fix214：重构 Antigravity 历史分页体验、轮次边界对齐与顶部悬浮加载指示（2026-12-10）
+
+- 入口／选择 → 双端分页协同与 Material 3 顶部悬浮状态提示：① 桥接 `antigravity-runtime.js` `page()` 将单页上限升至 `200`、字节阈值 `384 KiB`（仍保持 `maxDialogueTurns = 3`），并在超过 `limit` 后允许在同一 `turnId` 内向上扫尾收齐开篇 `userMessage`（不跨入第 4 轮），同时 `handleRequest` 游标回溯扩窗增加 `hasCompleteThreeTurns` 检查以确保完整返回 3 轮；② Android `ThreadHistoryPages.fetchThreadItemPage` 对 `antigravity:` 请求 `limit = 120`（Codex 保持 `30`），`TurnConversationPane` 对 AGY 初始窗口 `ANTIGRAVITY_INITIAL_RENDER_TAIL = 120`（Codex 保持 `48`）；③ `OlderHistoryProgress` 新增 `countOlderVisibleConversationMessages`、`minVisibleMessages` 与 `antigravityOlderHistoryRevealStart`（按最多 6 条未折叠可见对话气泡并对齐 `turnId` 开头、上限 180 条原始消息展开）；④ `TimelineHistoryLoading` 新增 `isTimelineAtOrNearHistoryTop`（距顶 `<= 96px` 或可见头部/首项区域即触发）、`withTimeoutOrNull(300L)` 代替无限等待滚停、允许用户新拖动手势重试失败加载，并对 AGY 按未折叠可见对话不足 4 条或存在 `recentGapCursor` 触发远端补充；⑤ `MessageList` 将 `showHistoryHeader` 与 `historyLoading.showHeader` 1:1 对齐，新增 `reachedHistoryStart`（「已到会话开头」低视觉干扰提示）及顶部叠加 Material 3 悬浮加载胶囊（`AnimatedVisibility` + `Surface(CircleShape, color = surfaceContainerHigh, contentColor = onSurface)` + `CircularProgressIndicator(primary)` + `LiveRegionMode.Polite` 与 `ProgressBarRangeInfo.Indeterminate` 无障碍语义），不消费底部 IME inset 且不引起 `LazyColumn` 布局跳动。
+- 构建／依赖 → 未调整 Android 工具链、JVM、依赖或资源限制。`fix214`／231，桥接侧 `antigravity-sync.test.js` 等 9 个核心测试文件共 185 项单测全通过（含新增重型 35 步工具轮次分页对齐测试）、零失败零跳过，并已热更新重启 `remodex-test-bridge.service`（PID `199305`）；Android Release 定向验证 `ThreadHistoryPagesTest`（17 项）、`OlderHistoryProgressTest`（14 项）、`TimelineHistoryLoadingTest`（10 项），全量 Release 190 套件 1182 项单测（含跨语言 Node 联测）全通过、零失败零错误零跳过，`lintVitalRelease`、R8 压缩与签名打包通过（`app-release.apk`，`8,563,733` 字节）；未重跑完整 lint，未在浅深色／大字体与 TalkBack 真机实测。
+- 待验收 → 实体手机升级 `fix214` 后在浅深色模式、大字体与 TalkBack 下验证：① 长工具 AGY 会话向上滑动接近顶部即可稳定触发，顶部悬浮加载胶囊清晰可见且不挡阅读；② 每次拉取按完整 Q&A 轮次饱满展开，不再出现被折叠工具吞没或只展开一两行的挤牙膏感；③ 到最早期会话时顶部显示「已到会话开头」。
+
+### fix215：优化对话底部新消息入场动效、AI 自适应逐字流式与帧级指数阻尼跟底（2026-12-11）
+
+- 入口／选择 → 纯 Android 客户端渲染与跟滚交互优化，遵循系统动画开关（`ValueAnimator.areAnimatorsEnabled()` 关闭时自动降级为瞬时渲染与跟底）且严格隔离首屏历史与上拉分页：① 新增 `LiveTimelineMotion.kt`（`LiveTimelineMotionController`、`computeNextStreamRevealLength`、`rememberSmoothedAssistantBody`、`liveTimelineItemEnterMotion`、`transientStatusEnterMotion`）：首屏未完成初始滚底或顶部历史分页 prepend 一律归为基线静默直出；仅对底部实时新增的 AI 回复启用 ~35fps（`28ms`）自适应追赶式逐字流式揭示（积压少时细腻逐字，大块 300+ 字自动提速在 ~360ms 内追平，带 UTF-16 Emoji 代理对与 Markdown 代码围栏头整行跨过保护）；对桌面同步气泡、工具卡、`AssistantWorkGroup` 折叠组、步骤卡与底部运行态行应用一次性 GPU `graphicsLayer` 轻盈上浮淡入（不改变测量尺寸，本机已发气泡保留既有 `outgoingBubbleMotion` 不叠加，长回复裂变为 `MessageChunk` 不重复闪入）；② `TimelineMarkdownCache.kt` 新增 `parseEphemeralMarkdown` 与 `LocalEphemeralMarkdownStream`，流式中间过渡帧不写入全局 256 槽 LRU 缓存，追平后直接命中预热文档；③ `TurnMessageRow.kt` 接入流式文本与「查看更多」/引用卡片收敛；`MessageList.kt` 提供 `LocalLiveTimelineMotion` 并挂载卡片入场与运行态行过渡；④ `TurnTimelineFollowBottom.kt` 新增帧率无关指数阻尼步进 `computeDampedBottomScrollStep`，`TurnConversationPane.kt` 自动跟底升级为 `withFrameNanos` 连续像素阻尼追底，消除新内容撑高时的硬跳，且手指拖动立即让出控制权。
+- 构建／依赖 → 未调整 Android 工具链、JVM、依赖或资源限制。`fix215`／232，新增 `LiveTimelineMotionTest`（4 项）与 `TurnTimelineFollowBottomTest.dampedBottomScrollConvergesMonotonicallyWithoutOvershoot`（1 项），Android Release 全量 191 套件 1187 项单测（含跨语言 Node 联测）全通过、零失败零错误零跳过，`lintVitalRelease`、R8 压缩与签名打包通过（`app-release.apk`，`8,563,729` 字节）；未改动服务端，未重跑完整 lint，未做真机实测。
+- 待验收 → 实体手机升级 `fix215` 后在浅深色、大字体与关闭系统动画（无障碍）模式下验证：① Antigravity 与 Codex 实时新回复呈现细腻且不拖慢的自适应逐字生长效果，代码块出现无闪烁；② 新插入的工具卡片、工作折叠组与运行态提示轻盈浮入且底部阻尼柔和跟滚不硬跳；③ 切会话首屏与上拉翻旧历史保持瞬时渲染、锚点不漂移；④ 拖动上滑时立即停止自动跟底。
+
+### fix216：修复上下文压缩期间状态一直显示为「正在处理…」的问题（2026-12-11）
+
+- 入口／选择 → 双端实时与历史压缩状态协同修复（无新 Material 控件布局变更）：① 桥接 `antigravity-runtime.js` `projectDesktopStepSlice` 为 `CORTEX_STEP_TYPE_CHECKPOINT` 补齐 `status` 字段（`inProgress` / `completed` / `failed`）；② Android `values/timeline_activity.xml` 与 `values-zh/timeline_activity.xml` 新增 `activity_compacting`（「Compacting context…」／「正在压缩上下文…」）；③ `ThreadHistoryDecoder` 新增 `decodeContextCompactionPreview` 并同时接入 `decodeTurns` 与 `decodeCompletedItem`（识别 `contextCompaction` 生命周期，运行中产出 `running> Context compaction`，完成保留 `Context compacted`）；④ `IncomingEventRouter.handleItemStarted` 补齐对 `contextCompaction` 与 AGY `:compact` 压缩命令开始事件的处理（自动激活轮次并补充默认 `inProgress` 状态以立即入列，随后由 `item/completed` 按同 `itemId` 原地收敛）；⑤ `TimelineMessageGrouping.deriveTransientActivityStatus` 新增 `isCompactingContext` 参数、跳过尾部空白 `assistant` 流式占位符防遮挡，并识别运行中压缩命令及 AGY `:compact:note` 摘要（当同伴 `:compact` 已完成时不再滞留提示）；`TurnCommandHumanizer` 人性化映射 `Compacting context` / `Compacted context`；`TimelinePresentation` 与 `TurnConversationPane` 透传 `compactBusy` 到状态栏。
+- 构建／依赖 → 未调整 Android 工具链、JVM、依赖或资源限制。`fix216`／233，桥接侧 9 个核心测试套件共 185 项单测全通过（含 `antigravity-sync.test.js` 压缩 `inProgress` → `completed` 投影校验）并已热更新重启 `remodex-test-bridge.service`（PID `1807356`）；Android 新增 `ContextCompactionRoutingTest`（3 项）与 `TimelineMessageGroupingTest.transientActivityStatus_derivesContextCompactionAndClearsAfterCompletion`（1 项），全量 Release 192 套件 1191 项单测（含跨语言 Node 联测）全通过、零失败零错误零跳过，`lintVitalRelease`、R8 压缩与签名打包通过（`app-release.apk`，`8,564,201` 字节）；未重跑完整 lint，未做真机实测。
+- 待验收 → 实体手机升级 `fix216` 后分别在 Codex `/compact` 与 Antigravity 会话触发上下文压缩时确认底部活动状态准确显示「正在压缩上下文…」，压缩完成后立即切换回后续思考/工具/回复或收敛为空闲。
+
+### fix217：修复 Antigravity 同轮后台续跑后预测回复滞留旧缓存及早期进度污染问题（2026-12-11）
+
+- 入口／选择 → 双端预测刷新与上下文提纯修复（无新增 UI 控件）：① 桥接 `antigravity-prediction.js` 新增轮次内容签名 `computePredictionTurnSignature`（`${sourceTurnId}@${digest}`），先校验最新快照再读取磁盘缓存（旧无摘要缓存自动失效重算并保持外部协议 `sourceTurnId` 不变）；重尾截断（35% 头 + 65% 尾，最新轮上限 3,400 字）并在最终回复 `>= 240` 字时剔除同轮早期过渡播报；升级系统提示词严禁再索要最终回复末尾已交付的安装包/产物；② 桥接 `antigravity-runtime.js` 在 `composer/prediction/read` 前先强制刷新目录并在 `getSessionSnapshot` 对齐 `historyVersion`，同轮镜像恢复时执行全会话 `predictor.invalidate(threadId)`，并在 `thread/turns/list` 摘要视图附加 `itemCount` 与 `lastItemId`；③ Android `ThreadTurnSnapshot`、`CodexServiceTurn.fetchLatestTurnSnapshot`、`ComposerPredictions`、`CodexServiceHistory` 引入 `latestSuccessfulTurnRevision`（`lastItemId#itemCount`），同 `turnId` 下内容修订变化或从无修订直播补全后自动作废旧内存预测重新采样；`TurnConversationPane` 将关闭记录键从 `sourceTurnId` 细化为 `"${sourceTurnId}|${text.hashCode()}"`。
+- 构建／依赖 → 未调整 Android 工具链、JVM、依赖或资源限制。`fix217`／234，桥接侧 9 个核心测试套件共 187 项单测全通过（含 `antigravity-prediction.test.js` 同 `turnId` 续跑刷新与早期进度剔除验证），并已热更新 `antigravity-prediction.js` 与 `antigravity-runtime.js` 重启 `remodex-test-bridge.service`（PID `2147405`）；Android 新增 `ComposerPredictionsTest`（2 项）与 `ThreadTurnSnapshotTest.fetchLatestTurnSnapshot_extractsTurnRevisionFromSummaryMetadata`（1 项），全量 Release 192 套件 1194 项单测（含跨语言 Node 联测）全通过、零失败零错误零跳过，`lintVitalRelease`、R8 压缩与签名打包通过（`app-release.apk`，`8,564,205` 字节）；未重跑完整 lint，未做真机实测。
+- 待验收 → 实体手机升级 `fix217` 后重新打开已由后台唤醒完成交付的 `CarPlay` 等 AGY 会话及新建长后台任务轮次，确认不再提示向助手索要已交付的安装包，而是围绕最终交付结果预测真机测试／提交等后续操作。
+
+### fix192：AGY 访问权限、对话顶栏标识、审批归属与官方风格模型选择（2026-12-07）
+
+- 入口／选择 → `ConversationHeader` 在 AGY 会话标题前复用侧栏同款 `Icons.Outlined.AutoAwesome`（✦）紧凑标识（不写死 Gemini，兼容 Claude）；`MainShell` 审批弹窗顶部补充 `Codex / Antigravity · 会话标题` 归属行；`SessionEnvironmentSections` 对 AGY 会话隐藏 Codex Cloud 入口并开放访问权限切换（`On-Request` / `Full Access`）；`ComposerModelSheet` 在新建草稿双来源时以原生 `FilterChip` 切换 `Codex / Antigravity`，并按官方 ACP `configOptions` 将 AGY 20 个平铺项合并为基座模型行 + 复用底部 `ComposerEffortSlider`（`Low / Medium / High / Extra`）。
+- 构建／依赖 → 未调整 Android 工具链、JDK、依赖或资源限制。fix192／209，Release 单测含新增 `antigravityModelsGroupThinkingLevelsLikeOfficialPicker` 与桥接 `full-access` 权限测试，发布 lint 与压缩签名打包通过；未重跑完整 lint。
+- 待验收 → 实体手机更新后的浅深色／大字体模型弹层切换、顶栏标识、AGY 权限切换与审批弹窗归属待设备验收。

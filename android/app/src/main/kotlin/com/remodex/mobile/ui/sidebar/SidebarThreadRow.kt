@@ -4,6 +4,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.Icon
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material3.Badge
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.ListItem
@@ -77,6 +81,8 @@ fun SidebarThreadRow(
         },
     ) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (thread.id.startsWith("antigravity:")) Icon(Icons.Outlined.AutoAwesome,
+                contentDescription = "Antigravity", modifier = Modifier.size(16.dp).align(Alignment.CenterVertically))
             Text(thread.displayTitle, modifier = Modifier.weight(1f).alignByBaseline(),
                 style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (relativeTime != null || showQuestion || isRunning || isUnread) {

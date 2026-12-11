@@ -8,7 +8,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import com.remodex.mobile.core.model.CodexMessage
+import com.remodex.mobile.core.model.CodexMessageKind
 import com.remodex.mobile.core.model.CodexMessageRole
+import com.remodex.mobile.core.model.CodexPlanStep
 import com.remodex.mobile.core.model.visibleSummaryParts
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -21,6 +23,7 @@ internal data class TimelinePresentation(
     val items: List<TimelineListItem> = emptyList(),
     val statusText: TimelineActivityLabel? = null,
     val activeSummary: List<String> = emptyList(),
+    val activeAntigravitySteps: List<CodexPlanStep> = emptyList(),
 ) {
     val elapsedFooterKeys = completedTimingFooters(items)
     val hasActivityRow: Boolean get() = statusText != null
@@ -38,7 +41,7 @@ internal class TimelinePresentationBuilder {
 
     @Synchronized
     fun build(messages: List<CodexMessage>, running: Boolean, activeTurnId: String?,
-              allMessages: List<CodexMessage> = messages): TimelinePresentation {
+              allMessages: List<CodexMessage> = messages, compacting: Boolean = false): TimelinePresentation {
         val summaryTurnId = activeTurnId ?: if (running) {
             // A busy thread may briefly lack its active turn id. Only trust a streaming
             // summary after the latest user input in this case.
@@ -71,13 +74,35 @@ internal class TimelinePresentationBuilder {
         messageCache.keys.retainAll(messages.mapTo(hashSetOf()) { it.id })
         preparedMessages.keys.retainAll(messages.mapTo(hashSetOf()) { it.id })
         previousItems = items.associateBy { it.stableKey }
+        val activeAntigravitySteps =
+            if (!running) {
+                emptyList()
+            } else {
+                val candidates =
+                    if (!activeTurnId.isNullOrBlank()) {
+                        allMessages.asReversed().asSequence().filter { it.turnId == activeTurnId }
+                    } else {
+                        allMessages.asReversed().asSequence().takeWhile { it.role != CodexMessageRole.user }
+                    }
+                candidates
+                    .firstOrNull { message ->
+                        message.role == CodexMessageRole.system &&
+                            message.kind == CodexMessageKind.plan &&
+                            message.threadId.startsWith("antigravity:") &&
+                            !message.planState?.steps.isNullOrEmpty()
+                    }
+                    ?.planState
+                    ?.steps
+                    .orEmpty()
+            }
         return TimelinePresentation(
             messages = messages,
             items = items,
-            statusText = messages.deriveTransientActivityStatus(running, activeTurnId),
+            statusText = messages.deriveTransientActivityStatus(running, activeTurnId, isCompactingContext = compacting),
             activeSummary = if (running && summaryTurnId != null) allMessages.asSequence()
                 .filter { it.turnId == summaryTurnId && it.reasoningSummary.isNotEmpty() }
                 .flatMap { it.visibleSummaryParts() }.toList() else emptyList(),
+            activeAntigravitySteps = activeAntigravitySteps,
         )
     }
 }
@@ -87,6 +112,7 @@ internal data class TimelineBuildRequest(
     val running: Boolean,
     val activeTurnId: String?,
     val allMessages: List<CodexMessage> = messages,
+    val compacting: Boolean = false,
 )
 
 /** Finish current preparation, then take the newest snapshot; fast input must not starve display. */
@@ -101,15 +127,16 @@ internal fun rememberTimelinePresentation(
     running: Boolean,
     activeTurnId: String?,
     allMessages: List<CodexMessage> = messages,
+    compacting: Boolean = false,
 ): TimelinePresentation = key(threadId) {
     val builder = remember(threadId) { TimelinePresentationBuilder() }
-    val request by rememberUpdatedState(TimelineBuildRequest(messages, running, activeTurnId, allMessages))
+    val request by rememberUpdatedState(TimelineBuildRequest(messages, running, activeTurnId, allMessages, compacting))
     val result by produceState(TimelinePresentation(), builder) {
         var previous: TimelinePresentation? = null
         snapshotFlow { request }.prepareTimeline { next ->
             // Thread/lifecycle cancellation still prevents publication to a departed screen.
             withContext(Dispatchers.Default) {
-                builder.build(next.messages, next.running, next.activeTurnId, next.allMessages).also {
+                builder.build(next.messages, next.running, next.activeTurnId, next.allMessages, next.compacting).also {
                     com.remodex.mobile.ui.turn.prepareTimelineMarkdown(it, previous)
                     previous = it
                 }

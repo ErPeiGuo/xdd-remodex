@@ -61,6 +61,14 @@ class TimelineMarkdownCacheTest {
         assertNull(settledTimelineMarkdown(message.copy(kind=CodexMessageKind.commandExecution)))
     }
 
+    @Test fun settledTimelineMarkdownDoesNotAppendTrailingEllipsisLineWhenTruncated() {
+        val longReply = (1..24).joinToString("\n") { "line $it" }
+        val rendered = settledTimelineMarkdown(message("long", longReply))
+        assertNotNull(rendered)
+        assertEquals((1..18).joinToString("\n") { "line $it" }, rendered)
+        assertFalse(rendered.endsWith("..."))
+    }
+
     private fun message(id:String,text:String)=CodexMessage(id=id,threadId="thread",turnId=id,
         itemId=id,role=CodexMessageRole.assistant,text=text,createdAt=Instant.EPOCH)
 }

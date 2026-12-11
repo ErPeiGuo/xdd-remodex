@@ -4,6 +4,7 @@ import com.remodex.mobile.R
 import com.remodex.mobile.core.model.CodexMessage
 import com.remodex.mobile.core.model.CodexMessageKind
 import com.remodex.mobile.core.model.CodexMessageRole
+import com.remodex.mobile.core.model.visibleSummaryParts
 
 /** More than this many identical tool rows in a row → one collapsible group. */
 internal const val TIMELINE_TOOL_GROUP_THRESHOLD = 3
@@ -35,6 +36,7 @@ internal sealed interface TimelineListItem {
     data class AssistantWorkGroup(
         val groupKey: String,
         val detailItems: List<TimelineListItem>,
+        val showDuration: Boolean = true,
     ) : TimelineListItem {
         init {
             require(detailItems.isNotEmpty())
@@ -75,9 +77,17 @@ internal fun List<CodexMessage>.toTimelineListItems(
     if (isEmpty()) return emptyList()
     val visibleMessages =
         filterNot { message ->
-            message.role == CodexMessageRole.system &&
+            (message.role == CodexMessageRole.system &&
                 message.kind == CodexMessageKind.thinking &&
-                (message.reasoningSummary.isEmpty() || (!collapseLatestTurn && message.turnId == activeTurnId))
+                (message.reasoningSummary.isEmpty() || (!collapseLatestTurn && message.turnId == activeTurnId))) ||
+                (message.role == CodexMessageRole.system &&
+                    message.kind == CodexMessageKind.plan &&
+                    message.threadId.startsWith("antigravity:")) ||
+                (message.role == CodexMessageRole.assistant &&
+                    message.kind == CodexMessageKind.chat &&
+                    message.text.isBlank() &&
+                    message.attachments.isEmpty() &&
+                    message.structuredUserInputRequest == null)
         }
     if (visibleMessages.isEmpty()) return emptyList()
     val out = ArrayList<TimelineListItem>(visibleMessages.size)
@@ -128,19 +138,71 @@ internal data class TimelineActivityLabel(@androidx.annotation.StringRes val res
 internal fun List<CodexMessage>.deriveTransientActivityStatus(
     isThreadRunning: Boolean,
     activeTurnId: String? = null,
+    isCompactingContext: Boolean = false,
 ): TimelineActivityLabel? {
+    if (isCompactingContext) return TimelineActivityLabel(R.string.activity_compacting)
     if (!isThreadRunning) return null
-    val latest = if (activeTurnId.isNullOrBlank()) lastOrNull() else lastOrNull { it.turnId == activeTurnId }
+    val scoped = if (activeTurnId.isNullOrBlank()) this else filter { it.turnId == activeTurnId }
+    val latest = scoped.lastOrNull { !isEmptyStreamingAssistantPlaceholder(it) } ?: scoped.lastOrNull()
     return when {
         latest == null -> TimelineActivityLabel(R.string.activity_working)
         latest.kind == CodexMessageKind.commandExecution -> commandExecutionStatus(latest.text)
         latest.kind == CodexMessageKind.fileChange -> fileChangeStatus(latest.text)
+        latest.kind == CodexMessageKind.thinking && isActiveCompactThinkingNote(latest, scoped) ->
+            TimelineActivityLabel(R.string.activity_compacting)
         latest.role == CodexMessageRole.assistant && latest.isStreaming && latest.text.isNotBlank() ->
             TimelineActivityLabel(R.string.activity_replying)
         latest.role == CodexMessageRole.user || latest.kind == CodexMessageKind.thinking ->
             TimelineActivityLabel(R.string.turn_top_bar_thinking)
         else -> TimelineActivityLabel(R.string.activity_working)
     }
+}
+
+private fun isEmptyStreamingAssistantPlaceholder(message: CodexMessage): Boolean =
+    message.role == CodexMessageRole.assistant &&
+        message.kind == CodexMessageKind.chat &&
+        message.text.isBlank() &&
+        message.attachments.isEmpty() &&
+        message.structuredUserInputRequest == null
+
+private fun isRunningContextCompactionText(text: String): Boolean {
+    val trimmed = text.trim()
+    if (trimmed.isEmpty()) return false
+    val phaseToken = trimmed.substringBefore('>').trim().lowercase()
+    val lower = trimmed.lowercase()
+    val isTerminal = phaseToken in setOf("completed", "complete", "ran", "failed", "stopped", "error") ||
+        lower == "context compacted" ||
+        lower == "已压缩上下文"
+    if (isTerminal) return false
+    val command = normalizedCommandText(trimmed)
+    return command == "context compaction" ||
+        command == "compacting context" ||
+        command == "context compacted" ||
+        command.startsWith("正在压缩上下文") ||
+        command.startsWith("compacting context")
+}
+
+private fun isActiveCompactThinkingNote(
+    message: CodexMessage,
+    scopedMessages: List<CodexMessage>,
+): Boolean {
+    val itemId = message.itemId?.trim()
+    val companionCompactSettled =
+        itemId != null &&
+            itemId.endsWith(":compact:note") &&
+            scopedMessages.any { candidate ->
+                candidate.kind == CodexMessageKind.commandExecution &&
+                    candidate.itemId == itemId.removeSuffix(":note") &&
+                    !isRunningContextCompactionText(candidate.text)
+            }
+    if (companionCompactSettled) return false
+    val summary = message.visibleSummaryParts().lastOrNull().orEmpty().trim()
+    val body = message.text.trim()
+    return itemId?.endsWith(":compact:note") == true ||
+        summary.contains("正在压缩上下文") ||
+        summary.contains("compacting context", ignoreCase = true) ||
+        body.contains("正在压缩上下文") ||
+        body.contains("compacting context", ignoreCase = true)
 }
 
 private fun fileChangeStatus(text: String): TimelineActivityLabel {
@@ -160,6 +222,9 @@ private fun fileChangeStatus(text: String): TimelineActivityLabel {
 }
 
 private fun commandExecutionStatus(text: String): TimelineActivityLabel {
+    if (isRunningContextCompactionText(text)) {
+        return TimelineActivityLabel(R.string.activity_compacting)
+    }
     if (text.substringBefore('>').trim().lowercase() in setOf("completed", "complete", "ran", "failed", "stopped", "error")) {
         return TimelineActivityLabel(R.string.activity_working)
     }
@@ -286,9 +351,28 @@ private fun List<TimelineListItem>.collapseAssistantWorkGroups(
         .groupBy { it.turnKey }
         .values
         .forEach { itemsForTurn ->
-            if (itemsForTurn.firstOrNull()?.turnKey == excludedTurnKey) return@forEach
+            val isAntigravityTurn = itemsForTurn.any { entry ->
+                entry.messages.any { it.threadId.startsWith("antigravity:") }
+            }
+            if (isAntigravityTurn) {
+                val isActiveTurn =
+                    itemsForTurn.firstOrNull()?.turnKey == excludedTurnKey ||
+                        itemsForTurn.lastAssistantChatMessageOrNull()?.isStreaming == true
+                collapseAntigravitySystemWorkSegments(
+                    itemsForTurn = itemsForTurn,
+                    activeOnlyTools = isActiveTurn,
+                    hiddenIndexes = hiddenIndexes,
+                    workGroupsByInsertIndex = workGroupsByInsertIndex,
+                )
+                return@forEach
+            }
+            if (itemsForTurn.firstOrNull()?.turnKey == excludedTurnKey) {
+                return@forEach
+            }
             val finalAssistantMessage = itemsForTurn.lastAssistantChatMessageOrNull() ?: return@forEach
-            if (finalAssistantMessage.isStreaming) return@forEach
+            if (finalAssistantMessage.isStreaming) {
+                return@forEach
+            }
             val hiddenItems =
                 itemsForTurn.filter { item ->
                     finalAssistantMessage.id !in item.messages.map { it.id } &&
@@ -393,6 +477,66 @@ private fun CodexMessage.isCollapsibleAssistantWork(): Boolean =
 
 private fun TimelineListItem.isAssistantWorkItem(): Boolean =
     timelineMessages().any { it.isCollapsibleAssistantWork() }
+
+private fun TimelineListItem.isActiveToolWorkItem(): Boolean =
+    when (this) {
+        is TimelineListItem.CommandExecutionGroup,
+        is TimelineListItem.FileChangeGroup,
+        -> true
+        is TimelineListItem.Single ->
+            message.role == CodexMessageRole.system &&
+                (message.kind == CodexMessageKind.commandExecution || message.kind == CodexMessageKind.fileChange)
+        else -> false
+    }
+
+/**
+ * Antigravity emits multiple user-facing assistant chat replies within one step turn (e.g. progress
+ * updates, main report, and follow-up confirmation). Never fold assistant chat replies into work
+ * details; collapse only contiguous system tool/thinking runs in-place so prose stays visible and
+ * chronological order is preserved.
+ */
+private fun collapseAntigravitySystemWorkSegments(
+    itemsForTurn: List<IndexedTurnItem>,
+    activeOnlyTools: Boolean,
+    hiddenIndexes: MutableSet<Int>,
+    workGroupsByInsertIndex: MutableMap<Int, TimelineListItem.AssistantWorkGroup>,
+) {
+    fun IndexedTurnItem.isFoldableSystemWork(): Boolean {
+        if (messages.any { it.structuredUserInputRequest != null || it.attachments.isNotEmpty() || it.text.contains("![") }) {
+            return false
+        }
+        return if (activeOnlyTools) {
+            item.isActiveToolWorkItem()
+        } else {
+            item.timelineMessages().all { it.role == CodexMessageRole.system } && item.isAssistantWorkItem()
+        }
+    }
+
+    val segments = mutableListOf<List<IndexedTurnItem>>()
+    var current = mutableListOf<IndexedTurnItem>()
+    for (entry in itemsForTurn) {
+        if (entry.isFoldableSystemWork()) {
+            current += entry
+        } else if (current.isNotEmpty()) {
+            segments += current
+            current = mutableListOf()
+        }
+    }
+    if (current.isNotEmpty()) segments += current
+    if (segments.isEmpty()) return
+
+    val baseGroupKey = itemsForTurn.first().groupKey
+    segments.forEachIndexed { segIndex, segment ->
+        hiddenIndexes += segment.map { it.index }
+        val key = if (segIndex == 0) "assistant-work-$baseGroupKey" else "assistant-work-$baseGroupKey-$segIndex"
+        workGroupsByInsertIndex[segment.first().index] =
+            TimelineListItem.AssistantWorkGroup(
+                groupKey = key,
+                detailItems = segment.map { it.item },
+                showDuration = segIndex == segments.lastIndex,
+            )
+    }
+}
 
 /** For a plain reply, place the duration once after its final chunk. Groups carry their own label. */
 internal fun completedTimingFooters(items: List<TimelineListItem>): Map<String, String> {

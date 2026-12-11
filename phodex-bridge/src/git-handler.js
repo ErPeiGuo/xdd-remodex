@@ -2269,7 +2269,9 @@ async function assertWorktreeHasNoBoundChats(worktreeRootPath, { sendCodexReques
     rows = { codex: [...activeDb, ...archivedDb, ...activeRollouts, ...archivedRollouts], openCode };
   } catch (error) {
     if (error.errorCode === "worktree_usage_unknown") throw error;
-    throw gitError("worktree_usage_unknown", "Could not verify which chats use this worktree. Try again when both runtimes are available.");
+    const failure = gitError("worktree_usage_unknown", "Could not verify which chats use this worktree. Try again when the runtimes are available.");
+    failure.cause = error;
+    throw failure;
   }
   for (const row of rows.openCode) {
     const directory = catalogRowDirectory(row);
@@ -2730,12 +2732,21 @@ function ensureTrailingNewline(value) {
   return value.endsWith("\n") ? value : `${value}\n`;
 }
 
+function gitExecEnv() {
+  const env = { ...process.env, LC_MESSAGES: "C", LANGUAGE: "C" };
+  if (env.LC_ALL) {
+    if (!env.LC_CTYPE) env.LC_CTYPE = env.LC_ALL;
+    delete env.LC_ALL;
+  }
+  return env;
+}
+
 async function gitDiffNoIndexNumstat(cwd, filePath) {
   try {
     const { stdout } = await execFileAsync(
       "git",
       ["diff", "--no-index", "--numstat", "--", "/dev/null", filePath],
-      { cwd, timeout: GIT_TIMEOUT_MS, maxBuffer: GIT_EXEC_MAX_BUFFER_BYTES }
+      { cwd, env: gitExecEnv(), timeout: GIT_TIMEOUT_MS, maxBuffer: GIT_EXEC_MAX_BUFFER_BYTES }
     );
     return stdout;
   } catch (err) {
@@ -2761,7 +2772,7 @@ async function gitDiffNoIndexPatch(cwd, filePath) {
     const { stdout } = await execFileAsync(
       "git",
       ["diff", "--no-index", "--binary", "--", "/dev/null", filePath],
-      { cwd, timeout: GIT_TIMEOUT_MS, maxBuffer: GIT_EXEC_MAX_BUFFER_BYTES }
+      { cwd, env: gitExecEnv(), timeout: GIT_TIMEOUT_MS, maxBuffer: GIT_EXEC_MAX_BUFFER_BYTES }
     );
     return stdout;
   } catch (err) {
@@ -2778,6 +2789,7 @@ async function gitDiffNoIndexPatch(cwd, filePath) {
 function git(cwd, ...args) {
   return execFileAsync("git", args, {
     cwd,
+    env: gitExecEnv(),
     timeout: GIT_TIMEOUT_MS,
     maxBuffer: GIT_EXEC_MAX_BUFFER_BYTES,
   })

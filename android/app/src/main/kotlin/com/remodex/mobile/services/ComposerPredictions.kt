@@ -6,7 +6,7 @@ import kotlinx.coroutines.flow.asStateFlow
 
 /** The server can explicitly skip a turn. Cache that outcome just like a suggestion. */
 internal class ComposerPredictions {
-    class Request(val thread: String, val turn: String)
+    class Request(val thread: String, val turn: String, val revision: String? = null)
     private class Entry(val request: Request, var finished: Boolean = false, var failed: Boolean = false, var text: String? = null, var typed: Boolean = false)
     private val entries = LinkedHashMap<String, Entry>()
     private val activeTurns = mutableMapOf<String, String>()
@@ -31,7 +31,7 @@ internal class ComposerPredictions {
         if (checks[thread] === check) checks.remove(thread)
     }
 
-    @Synchronized fun checked(thread: String, check: Any, completedTurn: String?): Request? {
+    @Synchronized fun checked(thread: String, check: Any, completedTurn: String?, revision: String? = null): Request? {
         if (checks[thread] !== check) return null
         val typed = checks.remove(thread)?.typed == true
         if (completedTurn == null) {
@@ -40,7 +40,7 @@ internal class ComposerPredictions {
         }
         activeTurns.remove(thread)
         if (entries[thread]?.failed == true) invalidate(thread)
-        val request = completed(thread, completedTurn)
+        val request = completed(thread, completedTurn, revision)
         if (typed) typing(thread)
         return request
     }
@@ -57,19 +57,20 @@ internal class ComposerPredictions {
         visible.value = visible.value - thread
     }
 
-    @Synchronized fun completed(thread: String, turn: String): Request? {
+    @Synchronized fun completed(thread: String, turn: String, revision: String? = null): Request? {
         val active = activeTurns[thread]
         if (active != null && active != turn) return null
         activeTurns.remove(thread)
         checks.remove(thread)
         val previous = entries[thread]
-        if (previous?.request?.turn == turn) {
+        val sameRevision = revision == null || previous?.request?.revision == revision
+        if (previous?.request?.turn == turn && sameRevision) {
             previous.text?.let { visible.value = visible.value + (thread to ComposerPrediction(turn, it, previous.typed)) }
             return null
         }
         invalidate(thread)
         if (entries.size >= 128) invalidate(entries.keys.first())
-        return Request(thread, turn).also { entries[thread] = Entry(it) }
+        return Request(thread, turn, revision).also { entries[thread] = Entry(it) }
     }
 
     @Synchronized fun fail(request: Request) {

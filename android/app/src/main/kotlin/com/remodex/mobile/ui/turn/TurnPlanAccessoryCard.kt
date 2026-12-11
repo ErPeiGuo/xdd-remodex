@@ -211,6 +211,7 @@ internal fun selectPlanBarMessage(
 }
 
 internal fun CodexMessage.shouldDisplayPlanBarAccessory(): Boolean {
+    if (threadId.startsWith("antigravity:")) return false
     if (role != CodexMessageRole.system || kind != CodexMessageKind.plan) return false
     if (isStreaming) return true
     val state = planState ?: return text.trim().isNotEmpty()

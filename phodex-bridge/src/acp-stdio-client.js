@@ -1,4 +1,4 @@
-// Minimal ACP v1 transport for the opt-in Antigravity proof of concept.
+// Bounded ACP v1 stdio transport for the optional Antigravity provider and probe.
 // No retries: a timeout or disconnect can leave a mutation's outcome unknown.
 const {spawn} = require('node:child_process');
 const {EventEmitter} = require('node:events');

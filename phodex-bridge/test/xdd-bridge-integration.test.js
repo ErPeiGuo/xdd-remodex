@@ -219,11 +219,14 @@ test("cold account requests share initialization with background maintenance and
   assert.equal((await waitForMessage(replies,m=>m.id==="profiles")).error.data.errorCode,"AUTH_PROFILES_UNAVAILABLE");
 });
 
-function loadBridgeWithTestDoubles({ createCodexTransportImpl, secureTransportImpl = createPlaintextSecureTransport }) {
+function loadBridgeWithTestDoubles({ createCodexTransportImpl, secureTransportImpl = createPlaintextSecureTransport, createAntigravityRuntimeImpl }) {
   const bridgePath = require.resolve("../src/bridge");
   const originalLoad = Module._load;
   delete require.cache[bridgePath];
   Module._load = function loadWithBridgeDoubles(request, parent, isMain) {
+    if (parent?.filename === bridgePath && request === "./antigravity-runtime" && createAntigravityRuntimeImpl) {
+      return {...originalLoad.call(this, request, parent, isMain), createAntigravityRuntime: createAntigravityRuntimeImpl};
+    }
     if (parent?.filename === bridgePath && request === "./codex-transport") {
       return { createCodexTransport: createCodexTransportImpl };
     }
@@ -589,4 +592,136 @@ test('phone catalog sync uses authenticated bridge identity and never reaches Co
   socket.send(JSON.stringify({method:'remodex/aiSessions/catalog/clear'}));
   await waitFor(()=>JSON.parse(fs.readFileSync(file)).connected===false);
   assert(!fake.sent.some(r=>r.method?.startsWith('remodex/aiSessions/')));
+});
+
+
+test("AGY phone routing keeps approvals, history, catalogs and diagnostics out of Codex", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'remodex-agy-router-'));
+  const previous = process.env.REMODEX_DEVICE_STATE_DIR;
+  process.env.REMODEX_DEVICE_STATE_DIR = root;
+  const relay = new WebSocket.Server({port: 0});
+  await new Promise(resolve => relay.once('listening', resolve));
+  let socket, bridge, fake, agy;
+  const replies = [];
+  relay.on('connection', value => {socket = value; value.on('message', raw => replies.push(JSON.parse(raw.toString())));});
+  const {createAntigravityRuntime} = require('../src/antigravity-runtime');
+  const {AntigravityAcpClient} = require('../src/antigravity-acp-client');
+  const {acpError} = require('../src/acp-stdio-client');
+  const {startBridge} = loadBridgeWithTestDoubles({createCodexTransportImpl() {
+    fake = createFakeCodexTransport();
+    const send = fake.send.bind(fake);
+    fake.send = raw => {
+      send(raw); const m = JSON.parse(raw);
+      if (m.method === 'initialize') fake.emitMessage({id:m.id,result:{userAgent:'fixture'}});
+      if (m.method === 'thread/list') fake.emitMessage({id:m.id,result:{data:[{id:'native-codex',cwd:__dirname,title:'same'}],nextCursor:null}});
+    };
+    return fake;
+  }, createAntigravityRuntimeImpl(options) {
+    agy = createAntigravityRuntime({...options, command:process.execPath, discover:false, desktopDataDir:null,
+      createClient:() => new AntigravityAcpClient({command:process.execPath,args:[path.join(__dirname,'fixtures/acp-agent.js'),'permission']}),
+      account:{models: async () => ({enabled:true,data:[]}), status:async () => {
+        throw acpError('AGY_COMMAND_REJECTED','fixture denied','usage',Object.assign(new Error('upstream denied'),{code:403}),{providerCode:'ACCOUNT_DENIED'});
+      }},
+    });
+    return agy;
+  }});
+  t.after(async () => {bridge?.stop(); await agy?.shutdown(); socket?.close();relay.close();
+    if(previous === undefined) delete process.env.REMODEX_DEVICE_STATE_DIR; else process.env.REMODEX_DEVICE_STATE_DIR = previous;
+    fs.rmSync(root,{recursive:true,force:true});});
+  bridge = startBridge({printPairingQr:false,config:{relayUrl:`ws://127.0.0.1:${relay.address().port}`,
+    pushServiceUrl:'',refreshEnabled:false,keepMacAwakeEnabled:false,codexEndpoint:'ws://test',desktopIpcLiveSyncEnabled:false}});
+  await waitFor(() => socket?.readyState === WebSocket.OPEN);
+  async function rpc(id,method,params={}) {
+    socket.send(JSON.stringify({id,method,params}));
+    return waitForMessage(replies,m=>m.id===id);
+  }
+  await rpc('agy-init','initialize',{clientInfo:{name:'codexmobile_android'}});
+  const started = await rpc('agy-new','thread/start',{runtimeProvider:'antigravity',cwd:__dirname});
+  assert.ok(!started.error, JSON.stringify(started));
+  const id = started.result.thread.id;
+  await rpc('agy-turn','turn/start',{threadId:id,input:[{type:'text',text:'same'}]});
+  const approval = await waitForMessage(replies,m=>m.method==='item/commandExecution/requestApproval');
+  const beforeReplay = replies.length;
+  await rpc('agy-resume','thread/resume',{threadId:id,excludeTurns:true});
+  assert.ok(replies.slice(beforeReplay).some(m=>m.id===approval.id && m.method===approval.method));
+  socket.send(JSON.stringify({id:approval.id,result:{decision:'accept'}}));
+  await waitForMessage(replies,m=>m.method==='turn/completed');
+  assert.equal((await rpc('agy-history','thread/items/list',{threadId:id})).result.data[0].item.type,'userMessage');
+  const catalog = await rpc('agy-list','thread/list',{limit:30});
+  assert.ok(catalog.result.data.some(t=>t.id===id));
+  assert.ok(catalog.result.data.some(t=>t.id==='native-codex'));
+  const readCatalog = agy.listThreadCatalog;
+  agy.listThreadCatalog = () => {throw acpError('STORAGE_FAILED','fixture catalog failed','load',new SyntaxError('bad state'));};
+  const degraded = await rpc('agy-list-degraded','thread/list',{limit:30});
+  assert.ok(degraded.result.data.some(t=>t.id===id));
+  assert.equal(degraded.result.remodexRuntimeErrors.antigravity.cause.type,'SyntaxError');
+  agy.listThreadCatalog = readCatalog;
+  const error = (await rpc('agy-account','remodex/antigravity/account/read')).error;
+  assert.equal(error.data.diagnostic.stage,'usage');
+  assert.equal(error.data.diagnostic.cause.code,403);
+  assert.equal(error.data.diagnostic.data.providerCode,'ACCOUNT_DENIED');
+  assert.equal((await rpc('agy-edit','remodex/message/editResend',{threadId:id})).error.code,-32601);
+  assert.equal(fake.sent.some(m=>m.params?.threadId===id || m.params?.runtimeProvider==='antigravity'),false);
+});
+
+test("phone thread/list discovers existing desktop AGY chats and history routes to the correct source", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'remodex-agy-existing-'));
+  const previous = process.env.REMODEX_DEVICE_STATE_DIR;
+  process.env.REMODEX_DEVICE_STATE_DIR = root;
+  const relay = new WebSocket.Server({port: 0});
+  await new Promise(resolve => relay.once('listening', resolve));
+  const replies = [];
+  let socket, bridge, fake, agy;
+  relay.on('connection', value => {socket = value; value.on('message', raw => replies.push(JSON.parse(raw.toString())));});
+  const {createAntigravityRuntime} = require('../src/antigravity-runtime');
+  const {AntigravityAcpClient} = require('../src/antigravity-acp-client');
+  const fixture = path.join(root, 'native.json');
+  fs.writeFileSync(fixture, JSON.stringify({sessions: [{sessionId:'native-existing', cwd:__dirname, title:'Same title', updatedAt:'2026-12-07T01:00:00Z',
+    updates:[{sessionUpdate:'user_message_chunk',content:{type:'text',text:'desktop question'}},
+      {sessionUpdate:'agent_message_chunk',content:{type:'text',text:'desktop answer'}}]}]}));
+  const {startBridge} = loadBridgeWithTestDoubles({createCodexTransportImpl() {
+    fake = createFakeCodexTransport();
+    const send = fake.send.bind(fake);
+    fake.send = raw => {
+      send(raw); const m = JSON.parse(raw);
+      if (m.method === 'initialize') fake.emitMessage({id:m.id,result:{userAgent:'fixture'}});
+      if (m.method === 'thread/list') fake.emitMessage({id:m.id,result:{data:m.params?.sectionId
+        ? [{id:'pinned-first',updatedAt:1},{id:'pinned-second',updatedAt:2}]
+        : [{id:'native-codex',cwd:__dirname,title:'Same title'}],nextCursor:null}});
+    };
+    return fake;
+  }, createAntigravityRuntimeImpl(options) {
+    return agy = createAntigravityRuntime({...options, command:process.execPath, desktopDataDir:'antigravity', readNativeCatalog: async () => null,
+      hiddenThreadIds:['antigravity:native-existing'],
+      createClient:() => new AntigravityAcpClient({command:process.execPath,args:[path.join(__dirname,'fixtures/acp-history-agent.js'),fixture]})});
+  }});
+  t.after(async () => {bridge?.stop(); await agy?.shutdown(); socket?.close(); relay.close();
+    if(previous === undefined) delete process.env.REMODEX_DEVICE_STATE_DIR; else process.env.REMODEX_DEVICE_STATE_DIR = previous;
+    fs.rmSync(root,{recursive:true,force:true});});
+  bridge = startBridge({printPairingQr:false,config:{relayUrl:`ws://127.0.0.1:${relay.address().port}`,
+    pushServiceUrl:'',refreshEnabled:false,keepMacAwakeEnabled:false,codexEndpoint:'ws://test',desktopIpcLiveSyncEnabled:false}});
+  await waitFor(() => socket?.readyState === WebSocket.OPEN);
+  async function rpc(id,method,params={}) {
+    socket.send(JSON.stringify({id,method,params})); return waitForMessage(replies,m=>m.id===id);
+  }
+  await rpc('init','initialize',{clientInfo:{name:'codexmobile_android'}});
+  const catalog = (await rpc('list','thread/list',{limit:30})).result;
+  assert.deepEqual(new Set(catalog.data.map(row=>row.id)), new Set(['native-codex','antigravity:desktop:native-existing']));
+  const pinned = (await rpc('pinned','thread/list',{sectionId:'01984de2-8f74-7c91-a3b2-5c5e937cf318',sortKey:'section_position',sortDirection:'asc',limit:40})).result;
+  assert.deepEqual(pinned.data.map(row=>row.id), ['pinned-first','pinned-second']);
+  assert.equal(replies.filter(m=>m.method==='thread/deleted').length,1);
+  await rpc('list-again','thread/list',{limit:30});
+  assert.equal(replies.filter(m=>m.method==='thread/deleted').length,1);
+  const id = 'antigravity:desktop:native-existing';
+  const sectionId = '01984de2-8f74-7c91-a3b2-5c5e937cf318';
+  assert.ok((await rpc('pin', 'thread/section/move', {threadId:id, sectionId})).result);
+  const withPin = (await rpc('pinned-agy','thread/list',{sectionId,limit:40})).result;
+  assert.deepEqual(withPin.data.map(row=>row.id), ['pinned-first','pinned-second',id]);
+  assert.ok((await rpc('visit', 'remodex/antigravity/thread/visit', {threadId:id})).result.thread.recencyAt);
+  assert.ok((await rpc('unpin', 'thread/section/move', {threadId:id,sectionId:null})).result);
+  assert.deepEqual((await rpc('unpinned','thread/list',{sectionId,limit:40})).result.data.map(row=>row.id), ['pinned-first','pinned-second']);
+  const history = (await rpc('history','thread/items/list',{threadId:id})).result;
+  assert.equal(history.data[0].item.text,'desktop answer');
+  assert.equal(history.data[1].item.content[0].text,'desktop question');
+  assert.equal(fake.sent.some(m=>m.params?.threadId===id),false);
 });

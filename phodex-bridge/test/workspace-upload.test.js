@@ -29,6 +29,8 @@ test('uses the completed original for inline compatibility and preserves runtime
   const request = { id: 1, method: 'turn/steer', params: { input: [original, native] } };
   const result = await inlineUploadedTurnImages(request, root);
   assert.deepEqual(result.params.input, [{ type: 'image', url: `data:image/png;base64,${png.toString('base64')}`, detail: 'original' }, native]);
+  const described = await inlineUploadedTurnImages(request, root, { includeDescription: true });
+  assert.deepEqual(described.params.input[0], { type: 'image', url: `data:image/png;base64,${png.toString('base64')}`, description: 'screen #1.png', detail: 'original' });
   assert.equal(request.params.input[0], original);
   assert.deepEqual(await fs.promises.readFile(uploaded.path), png);
   const outside = path.join(path.dirname(root), `${path.basename(root)}-outside.png`);

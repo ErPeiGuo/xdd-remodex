@@ -1,5 +1,6 @@
 <resources>
     <string name="activity_working">Working…</string>
+    <string name="activity_compacting">Compacting context…</string>
     <string name="activity_replying">Writing reply…</string>
     <string name="activity_patch">Applying patch…</string>
     <string name="activity_files">Editing files…</string>

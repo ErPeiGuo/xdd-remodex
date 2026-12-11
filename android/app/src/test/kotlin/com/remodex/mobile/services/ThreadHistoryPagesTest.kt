@@ -31,7 +31,7 @@ class ThreadHistoryPagesTest {
                     else -> response("""{"data":[{"id":"first","status":"inProgress","items":[]}],"nextCursor":null}""")
                 }
             }
-        for (read in listOf<suspend () -> Any>({ fetchRecentThreadHistory("thread", ::request) },
+        for (read in listOf<suspend () -> Any>({ fetchRecentThreadHistory("thread", request = ::request) },
             { fetchLatestTurnSnapshot("thread", ::request) })) {
             val pending = assertFailsWith<ThreadAwaitingFirstMessage> { read() }
             assertEquals("thread/turns/list", pending.method)
@@ -39,7 +39,7 @@ class ThreadHistoryPagesTest {
         }
         ready = true
         assertEquals("first", fetchLatestTurnSnapshot("thread", ::request).interruptibleTurnId)
-        assertEquals(1, fetchRecentThreadHistory("thread", ::request).turns.size)
+        assertEquals(1, fetchRecentThreadHistory("thread", request = ::request).turns.size)
     }
 
     @Test fun deferredFirstMessageIsScopedToItsThreadFirstPageAndExactRpcError() = runTest {
@@ -205,6 +205,54 @@ class ThreadHistoryPagesTest {
         assertEquals(live, merged.last())
         assertEquals(merged, HistoryMessageMerge.mergeOlderPage(merged, incoming, "gap"))
         assertEquals(existing, HistoryMessageMerge.mergeOlderPage(existing, emptyList(), "new"))
+    }
+
+    @Test fun forceRefreshFlagIsAttachedOnlyForAntigravityThreads() = runTest {
+        val seen = mutableListOf<Pair<String, JSONValue.Obj>>()
+        fetchThreadMetadata("antigravity:desktop:abc", forceRefresh = true) { method, params ->
+            seen += method to params
+            response("""{"thread":{"id":"antigravity:desktop:abc","turns":[]}}""")
+        }
+        fetchRecentThreadHistory("antigravity:desktop:abc", forceRefresh = true) { method, params ->
+            seen += method to params
+            response("""{"data":[{"turnId":"t1","item":{"id":"i1","type":"agentMessage","text":"ok"}}],"nextCursor":null}""")
+        }
+        fetchThreadMetadata("codex-thread", forceRefresh = true) { method, params ->
+            seen += method to params
+            response("""{"thread":{"id":"codex-thread","turns":[]}}""")
+        }
+        fetchRecentThreadHistory("codex-thread", forceRefresh = true) { method, params ->
+            seen += method to params
+            response("""{"data":[{"turnId":"t2","item":{"id":"i2","type":"agentMessage","text":"ok"}}],"nextCursor":null}""")
+        }
+        assertEquals(JSONValue.Bool(true), seen[0].second.map["forceRefresh"])
+        assertEquals(JSONValue.Bool(true), seen[1].second.map["forceRefresh"])
+        assertNull(seen[2].second.map["forceRefresh"])
+        assertNull(seen[3].second.map["forceRefresh"])
+    }
+
+    @Test fun fetchThreadItemPageUsesLargerLimitForAntigravityThanCodex() = runTest {
+        val capturedLimits = mutableListOf<Pair<String, Long?>>()
+        val emptyItemsResp = response("""{"data":[],"nextCursor":null}""")
+
+        fetchThreadItemPage("antigravity:desktop:large-history", cursor = null) { method, params ->
+            assertEquals("thread/items/list", method)
+            capturedLimits += (params.map["threadId"] as JSONValue.Str).value to (params.map["limit"] as? JSONValue.NumLong)?.value
+            emptyItemsResp
+        }
+        fetchThreadItemPage("codex-thread-normal", cursor = null) { method, params ->
+            assertEquals("thread/items/list", method)
+            capturedLimits += (params.map["threadId"] as JSONValue.Str).value to (params.map["limit"] as? JSONValue.NumLong)?.value
+            emptyItemsResp
+        }
+
+        assertEquals(
+            listOf(
+                "antigravity:desktop:large-history" to 120L,
+                "codex-thread-normal" to 30L,
+            ),
+            capturedLimits,
+        )
     }
 
 }

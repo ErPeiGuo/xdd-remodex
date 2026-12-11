@@ -152,13 +152,7 @@ internal class IncomingEventRouter(
             "codex/event/agent_message_content_delta",
             "codex/event/agent_message_delta",
             -> handleAgentDelta(obj)
-            "item/started" -> {
-                val item = obj?.get("item")?.objectValue
-                if (item?.get("type")?.stringValue.equals("reasoning", ignoreCase = true) &&
-                    ThreadHistoryDecoder.publicSummaryParts(item.orEmpty()).isNotEmpty()) {
-                    handleItemCompleted(obj, summarySnapshot = true)
-                }
-            }
+            "item/started" -> handleItemStarted(obj)
             "item/completed",
             "codex/event/item_completed",
             -> handleItemCompleted(obj)
@@ -653,6 +647,46 @@ internal class IncomingEventRouter(
         threadId: String,
         turnId: String?,
     ): String = "$threadId|${turnId?.trim()?.takeIf { it.isNotEmpty() } ?: "__turnless__"}"
+
+    private fun handleItemStarted(params: Map<String, JSONValue>?) {
+        val p = params ?: return
+        val item = p["item"]?.objectValue ?: return
+        val rawType =
+            item["type"]?.stringValue.orEmpty()
+                .replace("_", "")
+                .replace("-", "")
+                .lowercase()
+        when {
+            rawType == "reasoning" && ThreadHistoryDecoder.publicSummaryParts(item).isNotEmpty() ->
+                handleItemCompleted(p, summarySnapshot = true)
+            rawType == "contextcompaction" || isStartingCompactionCommand(rawType, item) -> {
+                val threadId = resolveThreadId(p) ?: IncomingNotificationParsers.extractThreadId(p)
+                val turnId = IncomingNotificationParsers.extractTurnId(p)
+                if (threadId != null) {
+                    markTurnActiveFromLiveEvent(threadId, turnId)
+                }
+                val effectiveParams =
+                    if (item["status"] == null) {
+                        p + ("item" to JSONValue.Obj(item + ("status" to JSONValue.Str("inProgress"))))
+                    } else {
+                        p
+                    }
+                handleItemCompleted(effectiveParams)
+            }
+        }
+    }
+
+    private fun isStartingCompactionCommand(
+        rawType: String,
+        item: Map<String, JSONValue>,
+    ): Boolean {
+        if (rawType != "commandexecution") return false
+        if (item["id"]?.stringValue?.endsWith(":compact") == true) return true
+        val command = item["command"]?.stringValue?.trim().orEmpty()
+        return command.contains("压缩上下文") ||
+            command.contains("context compaction", ignoreCase = true) ||
+            command.contains("compacting context", ignoreCase = true)
+    }
 
     private fun handleItemCompleted(
         params: Map<String, JSONValue>?,

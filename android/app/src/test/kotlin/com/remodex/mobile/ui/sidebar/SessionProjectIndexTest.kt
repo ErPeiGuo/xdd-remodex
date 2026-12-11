@@ -29,6 +29,36 @@ class SessionProjectIndexTest {
         assertEquals(listOf("01","05","08","12"), projectIndexLabels(anchors))
     }
 
+    @Test fun agyUsesSharedPinnedRecentAndWorkingGroups() {
+        val ids = listOf("antigravity:running", "antigravity:pinned", "antigravity:recent", "codex:recent", "antigravity:unvisited")
+        val rows = ids.map { CodexThread(it, title = "Same title", updatedAt = Instant.ofEpochSecond(999)) }
+        val groups = sidebarHomeGroups(rows, listOf(ids[1]), listOf(ids[0], ids[2], ids[3], ids[1]), setOf(ids[0]))
+        assertEquals(listOf(SidebarThreadGroupKind.Working, SidebarThreadGroupKind.Pinned, SidebarThreadGroupKind.Recent), groups.map { it.kind })
+        assertEquals(ids.take(4), groups.flatMap { it.threads }.map { it.id })
+        // Finishing and unpinning restores each chat to its real place in recents.
+        val idle = sidebarHomeGroups(rows, emptyList(), listOf(ids[0], ids[2], ids[3], ids[1]), emptySet())
+        assertEquals(listOf(ids[0], ids[2], ids[3], ids[1]), idle.single().threads.map { it.id })
+        assertEquals(SidebarThreadGroupKind.Recent, idle.single().kind)
+    }
+
+    @Test fun agyVisitsShareFirstPageWithCodexWithoutTreatingUpdatesAsVisits() {
+        val ids = listOf("codex-0", "antigravity:desktop:0", "codex-1", "codex-2", "antigravity:desktop:1", "codex-3")
+        val rows = ids.mapIndexed { i, id -> CodexThread(id, recencyAt = Instant.ofEpochSecond(100L - i), updatedAt = Instant.ofEpochSecond(i.toLong())) }
+        val unvisited = CodexThread("antigravity:desktop:unvisited", updatedAt = Instant.ofEpochSecond(1000))
+        val groups = sidebarHomeGroups(rows + unvisited, emptyList(), ids, emptySet())
+        assertEquals(ids, groups.single().threads.map { it.id })
+        val preview = SidebarThreadGrouping.applyGroupLimit(groups, 5).single()
+        assertEquals(ids.take(5), preview.visibleThreads.map { it.id })
+        assertEquals(1, preview.hiddenCount)
+    }
+
+    @Test fun openCodeActivityFallbackDoesNotBecomeAnAgyVisit() {
+        val rows = listOf(CodexThread("codex"), CodexThread("opencode:unvisited"), CodexThread("antigravity:unvisited"))
+        val groups = sidebarHomeGroups(rows, emptyList(), listOf("codex"), emptySet())
+        assertEquals(listOf(SidebarThreadGroupKind.Recent, SidebarThreadGroupKind.Updated), groups.map { it.kind })
+        assertEquals(listOf(listOf("codex"), listOf("opencode:unvisited")), groups.map { it.threads.map(CodexThread::id) })
+    }
+
     @Test fun flutterFlingArrivesAtItsDeclaredDistanceWithoutChangingDirection() {
         val forward = PrismClampingMotion(1600.0)
         val reverse = PrismClampingMotion(-1600.0)

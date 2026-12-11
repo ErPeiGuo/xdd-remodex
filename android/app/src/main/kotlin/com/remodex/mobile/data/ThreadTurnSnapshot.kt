@@ -11,6 +11,7 @@ internal data class ThreadTurnInterruptSnapshot(
     val hasInterruptibleTurnWithoutId: Boolean,
     val latestTurnId: String?,
     val latestSuccessfulTurnId: String? = null,
+    val latestSuccessfulTurnRevision: String? = null,
 )
 
 internal object ThreadTurnSnapshot {
@@ -126,7 +127,7 @@ internal object ThreadTurnSnapshot {
         hasStatusField(threadObject) && isInterruptibleTurnStatus(threadStatus)
 
     private fun hasStatusField(threadObject: Map<String, JSONValue>): Boolean =
-        threadObject["status"]?.stringValue != null ||
+        extractStatusString(threadObject["status"]) != null ||
             threadObject["turnStatus"]?.stringValue != null ||
             threadObject["turn_status"]?.stringValue != null ||
             threadObject["state"]?.stringValue != null ||
@@ -159,9 +160,14 @@ internal object ThreadTurnSnapshot {
         return t.ifEmpty { null }
     }
 
+    private fun extractStatusString(value: JSONValue?): String? =
+        value?.stringValue
+            ?: value?.objectValue?.get("type")?.stringValue
+            ?: value?.objectValue?.get("status")?.stringValue
+
     private fun normalizedInterruptTurnStatus(turnObject: Map<String, JSONValue>): String? {
         val status =
-            turnObject["status"]?.stringValue
+            extractStatusString(turnObject["status"])
                 ?: turnObject["turnStatus"]?.stringValue
                 ?: turnObject["turn_status"]?.stringValue
                 ?: turnObject["state"]?.stringValue
@@ -179,7 +185,10 @@ internal object ThreadTurnSnapshot {
         if (normalized.contains("inprogress") ||
             normalized.contains("running") ||
             normalized.contains("pending") ||
-            normalized.contains("started")
+            normalized.contains("started") ||
+            normalized == "active" ||
+            normalized == "busy" ||
+            normalized == "canceling"
         ) {
             return true
         }
@@ -188,7 +197,12 @@ internal object ThreadTurnSnapshot {
             normalized.contains("error") ||
             normalized.contains("interrupt") ||
             normalized.contains("cancel") ||
-            normalized.contains("stopped")
+            normalized.contains("stopped") ||
+            normalized == "idle" ||
+            normalized == "notloaded" ||
+            normalized == "unloaded" ||
+            normalized == "unknown" ||
+            normalized == "inactive"
         ) {
             return false
         }

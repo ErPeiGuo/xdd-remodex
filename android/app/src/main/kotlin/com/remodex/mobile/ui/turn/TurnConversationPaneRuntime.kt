@@ -51,15 +51,20 @@ internal fun buildRuntimeControlsState(
     autoLabel: String,
     normalTierLabel: String,
     reasoningEffortTitles: ReasoningEffortTitleStrings,
+    threadId: String? = null,
+    modelCatalogError: String? = null,
 ): TurnComposerRuntimeControlsState {
     val selectedId = selectedModelId?.trim()?.takeIf { it.isNotEmpty() }
-    val selectedModel = if (selectedId != null) {
-        models.firstOrNull { it.id == selectedId || it.model == selectedId }
+    val isAntigravity = threadId?.startsWith("antigravity:") ?: (selectedId?.startsWith("antigravity/") == true)
+    val scopedModels = models.filter { threadId == null || it.model.startsWith("antigravity/") == isAntigravity }
+    val providerSelectedId = selectedId?.takeIf { threadId == null || it.startsWith("antigravity/") == isAntigravity }
+    val selectedModel = if (providerSelectedId != null) {
+        scopedModels.firstOrNull { it.id == providerSelectedId || it.model == providerSelectedId }
     } else {
-        models.firstOrNull { it.isDefault } ?: models.firstOrNull()
+        scopedModels.firstOrNull { it.isDefault } ?: scopedModels.firstOrNull()
     }
     val modelOptions =
-        models.map {
+        scopedModels.map {
             TurnComposerRuntimeOption(
                 id = it.id,
                 label = it.displayName.ifBlank { it.model.ifBlank { it.id } },
@@ -75,7 +80,7 @@ internal fun buildRuntimeControlsState(
                         label = it.displayName.ifBlank { it.model.ifBlank { it.id } },
                         detail = it.description.takeIf { desc -> desc.isNotBlank() },
                     )
-                } ?: selectedId?.let { TurnComposerRuntimeOption(id = it, label = it) }
+                } ?: providerSelectedId?.let { TurnComposerRuntimeOption(id = it, label = it) }
                 ?: TurnComposerRuntimeOption(
                     id = TURN_COMPOSER_RUNTIME_AUTO_ID,
                     label = if (isLoadingModels) loadingLabel else modelFallbackLabel,
@@ -126,16 +131,22 @@ internal fun buildRuntimeControlsState(
                 )
             }
 
+    val agyFixed = TurnComposerRuntimeSelectorState(
+        selected = TurnComposerRuntimeOption(TURN_COMPOSER_RUNTIME_AUTO_ID, autoLabel),
+        options = emptyList(), enabled = false,
+    )
     return TurnComposerRuntimeControlsState(
+        isAntigravity = isAntigravity,
+        modelCatalogError = modelCatalogError,
         model = modelState,
-        reasoningEffort = reasoningState,
+        reasoningEffort = if (isAntigravity) agyFixed else reasoningState,
         accessMode =
             TurnComposerRuntimeSelectorState(
                 selected = accessOptions.first { it.id == selectedAccessMode.name },
                 options = accessOptions,
             ),
         serviceTier =
-            TurnComposerRuntimeSelectorState(
+            if (isAntigravity) agyFixed else TurnComposerRuntimeSelectorState(
                 selected =
                     serviceTierOptions.firstOrNull { it.id == selectedServiceTier?.name }
                         ?: serviceTierOptions.first(),
@@ -144,13 +155,78 @@ internal fun buildRuntimeControlsState(
     )
 }
 
-internal fun formatTurnSendError(e: Throwable): String =
-    when (e) {
-        is CodexServiceError.ThreadRemovedOnServer -> e.message ?: ""
-        is CodexServiceError.RpcFailure -> "${e.rpcError.code}: ${e.rpcError.message}"
+internal fun formatTurnSendError(
+    e: Throwable,
+    context: android.content.Context? = null,
+    locale: java.util.Locale = java.util.Locale.getDefault(),
+): String {
+    val chain = generateSequence(e) { it.cause }.take(8).toList()
+    val isZh = locale.language.equals("zh", ignoreCase = true)
+    fun text(resId: Int, zh: String, en: String, vararg args: Any): String =
+        if (context != null) {
+            if (args.isEmpty()) context.getString(resId) else context.getString(resId, *args)
+        } else {
+            val template = if (isZh) zh else en
+            if (args.isEmpty()) template else String.format(locale, template, *args)
+        }
+
+    chain.firstOrNull { it is CodexServiceError.ThreadRemovedOnServer }?.let {
+        return it.message ?: ""
+    }
+    chain.firstOrNull { it is CodexServiceError.RpcFailure }?.let { failure ->
+        val rpc = failure as CodexServiceError.RpcFailure
+        return "${rpc.rpcError.code}: ${rpc.rpcError.message}"
+    }
+    chain.firstOrNull { it is com.remodex.mobile.core.transport.RelaySocketClosed }?.let { closed ->
+        val code = (closed as com.remodex.mobile.core.transport.RelaySocketClosed).code
+        return when (code) {
+            4004 -> text(
+                com.remodex.mobile.R.string.error_bridge_temporarily_unavailable,
+                "电脑端桥接服务暂时离线或正在重启，请稍后重试（4004）",
+                "Host bridge is temporarily offline or restarting. Retry in a moment (4004).",
+            )
+            4002 -> text(
+                com.remodex.mobile.R.string.error_bridge_session_unavailable,
+                "电脑端桥接会话未在线，请确认服务已启动后重试（4002）",
+                "Host bridge session is offline. Check the bridge service and retry (4002).",
+            )
+            4003 -> text(
+                com.remodex.mobile.R.string.error_connection_replaced,
+                "当前连接已被新的客户端接管，请重新连接后重试（4003）",
+                "This connection was replaced by a newer client. Reconnect and retry (4003).",
+            )
+            4000 -> text(
+                com.remodex.mobile.R.string.error_pairing_params_invalid,
+                "配对连接参数无效，请重新扫码配对（4000）",
+                "Pairing connection parameters are invalid. Scan a new QR code (4000).",
+            )
+            else -> text(
+                com.remodex.mobile.R.string.error_relay_connection_closed,
+                "与中继服务的连接已中断（%d），请等待重连后重试",
+                "Relay connection closed (%d). Wait for reconnection and retry.",
+                code,
+            )
+        }
+    }
+    if (chain.any { it === CodexServiceError.Disconnected }) {
+        return text(
+            com.remodex.mobile.R.string.error_bridge_disconnected,
+            "尚未连接到电脑端桥接服务，请等待重连后重试",
+            "Not connected to the host bridge. Wait for reconnection and retry.",
+        )
+    }
+    if (chain.any { it is java.util.concurrent.TimeoutException || it is java.net.SocketTimeoutException }) {
+        return text(
+            com.remodex.mobile.R.string.error_request_timed_out,
+            "请求超时，电脑端暂未响应，请稍后重试",
+            "Request timed out waiting for the host bridge. Please retry.",
+        )
+    }
+    return when (e) {
         is CodexServiceError -> e.message ?: e.javaClass.simpleName
         else -> e.message ?: e.javaClass.simpleName
     }
+}
 
 internal fun formatVoiceTranscriptionError(
     e: Throwable,

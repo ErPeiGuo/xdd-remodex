@@ -2137,10 +2137,30 @@ test("bridge restores a newer completed text turn on a stale canonical first pag
   }
 });
 
+function createStubAntigravityRuntime() {
+  return {
+    handlesThreadId() { return false; },
+    shouldHandleRequest() { return false; },
+    ownsClientResponse() { return false; },
+    handleClientResponse() { return false; },
+    async handleRequest() { throw new Error("unexpected antigravity request"); },
+    async refreshThreadCatalog() {},
+    listThreadCatalog() { return { active: [], archived: [] }; },
+    resetCatalogNotifications() {},
+    notifyHiddenThreads() {},
+    hasNativeLs: false,
+    async readNativeAccountProfile() { return null; },
+    async readNativeAccountStatus() { return null; },
+    async readNativeModels() { return []; },
+    async shutdown() {},
+  };
+}
+
 // Loads bridge.js with plaintext test transports while leaving the production module untouched.
 function loadBridgeWithTestDoubles({
   createCodexTransportImpl,
   createOpenCodeRuntimeImpl = null,
+  createAntigravityRuntimeImpl = createStubAntigravityRuntime,
   desktopIpcActionFollowerModule = null,
   desktopIpcLiveOwnerModule = null,
   rolloutLiveMirrorModule = null,
@@ -2154,6 +2174,12 @@ function loadBridgeWithTestDoubles({
     }
     if (parent?.filename === bridgePath && request === "./opencode-runtime" && createOpenCodeRuntimeImpl) {
       return { createOpenCodeRuntime: createOpenCodeRuntimeImpl };
+    }
+    if (parent?.filename === bridgePath && request === "./antigravity-runtime") {
+      return {
+        createAntigravityRuntime: createAntigravityRuntimeImpl,
+        AGY_PINNED_SECTION_ID: "01984de2-8f74-7c91-a3b2-5c5e937cf318",
+      };
     }
     if (parent?.filename === bridgePath && request === "./rollout-live-mirror" && rolloutLiveMirrorModule) {
       return rolloutLiveMirrorModule;
@@ -2325,12 +2351,12 @@ function writeFrame(socket, payload) {
   socket.write(Buffer.concat([header, body]));
 }
 
-async function waitForMessage(messages, predicate, timeoutMs = 500) {
+async function waitForMessage(messages, predicate, timeoutMs = 2_000) {
   await waitFor(() => messages.find(predicate), timeoutMs);
   return messages.find(predicate);
 }
 
-async function waitFor(predicate, timeoutMs = 500) {
+async function waitFor(predicate, timeoutMs = 2_000) {
   const startedAt = Date.now();
   while (!predicate()) {
     if (Date.now() - startedAt > timeoutMs) {

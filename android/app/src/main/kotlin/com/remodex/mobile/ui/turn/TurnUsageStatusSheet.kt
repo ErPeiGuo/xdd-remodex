@@ -73,6 +73,11 @@ import com.remodex.mobile.ui.theme.RemodexModalBottomSheet
 import java.time.Instant
 import kotlinx.coroutines.launch
 
+internal enum class UsageQuotaProvider {
+    Codex,
+    Antigravity,
+}
+
 /**
  * J.7d: detailed usage + account rate limits for the current thread, backed by
  * [CodexRepository] flows (same as Settings and [TurnComposerUsageStrip]).
@@ -84,19 +89,93 @@ internal fun ThreadUsageStatusBottomSheet(
     onDismiss: () -> Unit,
     threadId: String,
     repository: CodexRepository,
+    initialProvider: UsageQuotaProvider? = null,
 ) {
     if (!visible) return
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val agySnapshot by repository.antigravityAccount.collectAsStateWithLifecycle()
+    val defaultProvider = initialProvider ?: if (threadId.startsWith("antigravity:")) UsageQuotaProvider.Antigravity else UsageQuotaProvider.Codex
+    var selectedProvider by rememberSaveable(threadId, initialProvider) { mutableStateOf(defaultProvider) }
+    val showProviderTabs = agySnapshot?.enabled == true || selectedProvider == UsageQuotaProvider.Antigravity
+
     RemodexModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         sheetGesturesEnabled = true,
     ) {
-        ThreadUsageStatusSheetContent(
-            threadId = threadId,
-            repository = repository,
-            onDismiss = LocalSheetClose.current,
-        )
+        val closeSheet = LocalSheetClose.current
+        val providerSwitcher: (@Composable () -> Unit)? = if (showProviderTabs) {
+            {
+                com.remodex.mobile.ui.settings.AccountProviderSegmentedBar(
+                    antigravitySelected = selectedProvider == UsageQuotaProvider.Antigravity,
+                    onSelectAntigravity = { selectedProvider = if (it) UsageQuotaProvider.Antigravity else UsageQuotaProvider.Codex },
+                    inSheet = true,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
+                )
+            }
+        } else null
+        if (selectedProvider == UsageQuotaProvider.Antigravity) {
+            AntigravityUsageSheetContent(
+                repository = repository,
+                onDismiss = closeSheet,
+                providerSwitcher = providerSwitcher,
+            )
+        } else {
+            ThreadUsageStatusSheetContent(
+                threadId = threadId.takeUnless { it.startsWith("antigravity:") }.orEmpty(),
+                repository = repository,
+                onDismiss = closeSheet,
+                providerSwitcher = providerSwitcher,
+            )
+        }
+    }
+}
+
+@Composable
+private fun AntigravityUsageSheetContent(
+    repository: CodexRepository,
+    onDismiss: () -> Unit,
+    providerSwitcher: (@Composable () -> Unit)? = null,
+) {
+    val ready by repository.isSessionReady.collectAsStateWithLifecycle()
+    val conn by repository.connectionState.collectAsStateWithLifecycle()
+    val loading by repository.isLoadingAntigravityAccount.collectAsStateWithLifecycle()
+    val deviceId by repository.currentTrustedMacDeviceId.collectAsStateWithLifecycle()
+    val connected = ready && conn is ConnectionState.Connected
+    val scope = rememberCoroutineScope()
+
+    Column(Modifier.fillMaxWidth().fillMaxHeight(.88f)) {
+        Row(Modifier.fillMaxWidth().padding(start = 24.dp, end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(stringResource(R.string.turn_usage_sheet_title), Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+            val refreshLabel = stringResource(R.string.cd_turn_usage_sheet_refresh_all)
+            IconButton(
+                onClick = { scope.launch { repository.refreshAntigravityAccount(force = true) } },
+                enabled = connected && !loading,
+                modifier = Modifier.semantics { contentDescription = refreshLabel },
+            ) {
+                if (loading) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                else Icon(Icons.Outlined.Refresh, null)
+            }
+            IconButton(onClick = onDismiss) {
+                Icon(Icons.Outlined.Close, stringResource(R.string.cd_turn_usage_sheet_close))
+            }
+        }
+        providerSwitcher?.invoke()
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 10.dp)
+                .padding(bottom = 24.dp),
+        ) {
+            androidx.compose.runtime.key(deviceId) {
+                com.remodex.mobile.ui.settings.AntigravityAccountSection(
+                    repository = repository,
+                    connected = connected,
+                    inSheet = true,
+                )
+            }
+        }
     }
 }
 
@@ -105,6 +184,7 @@ private fun ThreadUsageStatusSheetContent(
     threadId: String,
     repository: CodexRepository,
     onDismiss: () -> Unit,
+    providerSwitcher: (@Composable () -> Unit)? = null,
 ) {
     val ready by repository.isSessionReady.collectAsStateWithLifecycle()
     val conn by repository.connectionState.collectAsStateWithLifecycle()
@@ -198,6 +278,7 @@ private fun ThreadUsageStatusSheetContent(
                 Icon(Icons.Outlined.Close, stringResource(R.string.cd_turn_usage_sheet_close))
             }
         }
+        providerSwitcher?.invoke()
         Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(horizontal = 24.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(
                 stringResource(when {

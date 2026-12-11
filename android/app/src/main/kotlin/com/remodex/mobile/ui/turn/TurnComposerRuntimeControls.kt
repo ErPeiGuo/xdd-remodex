@@ -17,6 +17,8 @@ internal data class TurnComposerRuntimeSelectorState(
 )
 
 internal data class TurnComposerRuntimeControlsState(
+    val isAntigravity: Boolean = false,
+    val modelCatalogError: String? = null,
     val model: TurnComposerRuntimeSelectorState = defaultModel,
     val reasoningEffort: TurnComposerRuntimeSelectorState = defaultReasoningEffort,
     val accessMode: TurnComposerRuntimeSelectorState = defaultAccessMode,

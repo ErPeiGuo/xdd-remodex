@@ -54,12 +54,86 @@ private fun TimelineListItem.messageIds(): List<String> = when (this) {
     is TimelineListItem.FileChangeGroup -> messages.map { it.id }
 }
 
-internal data class HistoryViewportAnchor(val key: String, val messageId: String?, val offset: Int)
+internal data class HistoryViewportAnchor(
+    val key: String,
+    val messageIds: List<String>,
+    val offset: Int,
+) {
+    constructor(key: String, messageId: String?, offset: Int) : this(
+        key = key,
+        messageIds = listOfNotNull(messageId),
+        offset = offset,
+    )
+}
+
 internal fun historyAnchorIndex(items: List<TimelineListItem>, anchor: HistoryViewportAnchor): Int? =
     items.indexOfFirst { it.stableKey == anchor.key }.takeIf { it >= 0 }
-        ?: anchor.messageId?.let { id -> items.indexOfFirst { id in it.messageIds() }.takeIf { it >= 0 } }
+        ?: anchor.messageIds.firstNotNullOfOrNull { id ->
+            items.indexOfFirst { id in it.messageIds() }.takeIf { it >= 0 }
+        }
 
-internal data class TimelineHistoryLoadingUi(val modifier: Modifier, val busy: Boolean, val error: String?, val showHeader: Boolean, val load: () -> Unit)
+internal fun isTimelineAtOrNearHistoryTop(
+    canScrollBackward: Boolean,
+    firstVisibleItemIndex: Int,
+    firstVisibleItemScrollOffset: Int,
+    headerCount: Int,
+    thresholdPx: Int = 96,
+): Boolean =
+    !canScrollBackward ||
+        (headerCount > 0 && firstVisibleItemIndex < headerCount) ||
+        (firstVisibleItemIndex <= headerCount && firstVisibleItemScrollOffset <= thresholdPx)
+
+internal fun isTimelineAtOrNearHistoryTop(
+    listState: LazyListState,
+    headerCount: Int,
+    thresholdPx: Int = 96,
+): Boolean = isTimelineAtOrNearHistoryTop(
+    canScrollBackward = listState.canScrollBackward,
+    firstVisibleItemIndex = listState.firstVisibleItemIndex,
+    firstVisibleItemScrollOffset = listState.firstVisibleItemScrollOffset,
+    headerCount = headerCount,
+    thresholdPx = thresholdPx,
+)
+
+internal fun shouldRestoreHistoryAnchor(
+    gestureChanged: Boolean,
+    firstVisibleItemIndex: Int,
+    headerCount: Int,
+): Boolean = !gestureChanged || firstVisibleItemIndex <= headerCount + 1
+
+/**
+ * Pick the viewport anchor to preserve when revealing older messages above [boundary].
+ * Never anchor to a newly prepended message (index < [boundary]), which would lock the
+ * viewport at the new top and push older reading content downward.
+ */
+internal fun selectHistoryViewportAnchor(
+    rows: List<CodexMessage>,
+    boundary: Int,
+    currentAnchor: HistoryViewportAnchor?,
+    initialAnchor: HistoryViewportAnchor?,
+    presentationItems: List<TimelineListItem>,
+): HistoryViewportAnchor? {
+    val existingIds = rows.drop(boundary.coerceIn(0, rows.size)).mapTo(hashSetOf()) { it.id }
+    fun HistoryViewportAnchor?.belongsToExistingWindow(): Boolean =
+        this != null && (existingIds.isEmpty() || messageIds.any { it in existingIds })
+
+    if (currentAnchor.belongsToExistingWindow()) return currentAnchor
+    if (initialAnchor.belongsToExistingWindow()) return initialAnchor
+    return presentationItems.firstOrNull { item ->
+        existingIds.isEmpty() || item.messageIds().any { it in existingIds }
+    }?.let { item ->
+        HistoryViewportAnchor(item.stableKey, item.messageIds(), 0)
+    }
+}
+
+internal data class TimelineHistoryLoadingUi(
+    val modifier: Modifier,
+    val busy: Boolean,
+    val error: String?,
+    val showHeader: Boolean,
+    val reachedStart: Boolean = false,
+    val load: () -> Unit,
+)
 
 private data class PendingHistoryAnchor(val anchor: HistoryViewportAnchor?, val firstId: String, val gesture: Int)
 
@@ -79,9 +153,11 @@ internal fun rememberTimelineHistoryLoading(
     error: String?,
     ready: Boolean,
     historyRevision: Long,
+    pulledHistoryAtTop: Boolean = false,
     onReadHistory: () -> Unit,
     onReveal: (String, Int) -> Unit,
 ): TimelineHistoryLoadingUi = key(threadId, historyRevision) {
+    val isAntigravity = threadId.startsWith("antigravity:")
     val scope = rememberCoroutineScope()
     val gate = remember { TimelineHistoryAutoLoadGate() }
     var busy by remember { mutableStateOf(false) }
@@ -91,7 +167,12 @@ internal fun rememberTimelineHistoryLoading(
     val latestMessages by rememberUpdatedState(messages)
     val latestVisibleMessages by rememberUpdatedState(visibleMessages)
     val latestPresentation by rememberUpdatedState(presentation)
-    val showHeader = displayedHiddenCount > 0 || canLoadRemote || remoteLoading || busy || !error.isNullOrBlank() || localFailure != null
+    val reachedStart = ready && displayedHiddenCount == 0 && !canLoadRemote &&
+        !remoteLoading && !busy && pending == null &&
+        error.isNullOrBlank() && localFailure == null &&
+        pulledHistoryAtTop && visibleMessages.isNotEmpty()
+    val showHeader = displayedHiddenCount > 0 || canLoadRemote || remoteLoading ||
+        busy || pending != null || !error.isNullOrBlank() || localFailure != null || reachedStart
     val latestHeaderCount by rememberUpdatedState(if (showHeader) 1 else 0)
     val visible by rememberUpdatedState(LocalTimelineRenderingEnabled.current)
     val hidden by rememberUpdatedState(hiddenCount)
@@ -112,14 +193,36 @@ internal fun rememberTimelineHistoryLoading(
             scope.launch {
                 var stage = "older_history_request"
                 try {
+                    fun captureVisibleAnchor(): HistoryViewportAnchor? =
+                        listState.layoutInfo.visibleItemsInfo.firstNotNullOfOrNull { info ->
+                            latestPresentation.items.firstOrNull { it.stableKey == info.key }?.let { item ->
+                                HistoryViewportAnchor(item.stableKey, item.messageIds(), info.offset)
+                            }
+                        }
+
                     val beforeMessageId = latestVisibleMessages.firstOrNull()?.id
+                    val initialAnchor = captureVisibleAnchor()
                     repository.retainHistoryWindow(threadId, reading = true)
+                    val rowsBeforeRemote = repository.messagesByThread.value[threadId].orEmpty()
+                    val remoteBoundary = olderHistoryBoundary(rowsBeforeRemote, beforeMessageId)
+                    val minRemoteVisible = if (isAntigravity) 4 else 1
+                    val hiddenVisibleDialogue = if (isAntigravity) {
+                        countOlderVisibleConversationMessages(rowsBeforeRemote, remoteBoundary)
+                    } else {
+                        hidden
+                    }
                     val hasGap = repository.threadHistoryPaginationByThread.value[threadId]?.recentGapCursor != null
-                    if ((hidden == 0 || hasGap) && connectionReady && canRemote) {
+                    val needsRemoteFetch = if (isAntigravity) {
+                        hiddenVisibleDialogue < minRemoteVisible || hasGap
+                    } else {
+                        hidden == 0 || hasGap
+                    }
+                    if (needsRemoteFetch && connectionReady && canRemote) {
                         loadOlderHistoryUntilVisibleProgress(
                             beforeMessageId = beforeMessageId,
                             messages = { repository.messagesByThread.value[threadId].orEmpty() },
                             pagination = { repository.threadHistoryPaginationByThread.value[threadId] },
+                            minVisibleMessages = minRemoteVisible,
                             loadPage = {
                                 if (!repository.isSessionReady.value) throw CodexServiceError.Disconnected
                                 repository.loadOlderThreadHistory(threadId)
@@ -136,15 +239,26 @@ internal fun rememberTimelineHistoryLoading(
                         }
                     }
                     stage = "history_reveal"
-                    snapshotFlow { !visible || !listState.isScrollInProgress }.first { it }
+                    withTimeoutOrNull(300L) {
+                        snapshotFlow { !visible || !listState.isScrollInProgress }.first { it }
+                    }
                     if (!visible) return@launch
+                    readHistory()
                     val rows = latestMessages
                     val start = olderHistoryBoundary(rows, beforeMessageId)
-                    val nextStart = olderHistoryRevealStart(rows, start)
+                    val nextStart = if (isAntigravity) {
+                        antigravityOlderHistoryRevealStart(rows, start)
+                    } else {
+                        olderHistoryRevealStart(rows, start, maxBatch = 80)
+                    }
                     if (nextStart < start) {
-                        val layout = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.key != "load-earlier-messages" }
-                        val item = layout?.let { entry -> latestPresentation.items.firstOrNull { it.stableKey == entry.key } }
-                        val anchor = if (layout != null && item != null) HistoryViewportAnchor(item.stableKey, item.messageIds().firstOrNull(), layout.offset) else null
+                        val anchor = selectHistoryViewportAnchor(
+                            rows = rows,
+                            boundary = start,
+                            currentAnchor = captureVisibleAnchor(),
+                            initialAnchor = initialAnchor,
+                            presentationItems = latestPresentation.items,
+                        )
                         pending = PendingHistoryAnchor(anchor, rows[nextStart].id, gesture)
                         reveal(rows[nextStart].id, rows.size - nextStart)
                         stage = "history_presentation"
@@ -170,17 +284,19 @@ internal fun rememberTimelineHistoryLoading(
         }
     }
     val canAuto by rememberUpdatedState(
-        visible && !busy && pending == null && !remoteLoading && error.isNullOrBlank() && localFailure == null &&
+        visible && !busy && pending == null && !remoteLoading &&
             (hiddenCount > 0 || (ready && canLoadRemote)),
     )
     val connection = remember(listState) {
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                if (gate.scroll(available.y, source == NestedScrollSource.UserInput, !listState.canScrollBackward, canAuto)) load()
+                val atTop = isTimelineAtOrNearHistoryTop(listState, latestHeaderCount)
+                if (gate.scroll(available.y, source == NestedScrollSource.UserInput, atTop, canAuto)) load()
                 return Offset.Zero
             }
             override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
-                if (gate.scroll(consumed.y + available.y, source == NestedScrollSource.UserInput, !listState.canScrollBackward, canAuto)) load()
+                val atTop = isTimelineAtOrNearHistoryTop(listState, latestHeaderCount)
+                if (gate.scroll(consumed.y + available.y, source == NestedScrollSource.UserInput, atTop, canAuto)) load()
                 return Offset.Zero
             }
         }
@@ -192,15 +308,29 @@ internal fun rememberTimelineHistoryLoading(
         val request = pending
         if (request != null && presentation.messages.firstOrNull()?.id == request.firstId &&
             visibleMessages.firstOrNull()?.id == request.firstId) {
-            if (gesture == request.gesture && !listState.isScrollInProgress) request.anchor?.let { anchor ->
-                historyAnchorIndex(presentation.items, anchor)?.let { index ->
-                    listState.requestScrollToItem(index + latestHeaderCount, -anchor.offset)
+            if (shouldRestoreHistoryAnchor(
+                    gestureChanged = gesture != request.gesture,
+                    firstVisibleItemIndex = listState.firstVisibleItemIndex,
+                    headerCount = latestHeaderCount,
+                )
+            ) {
+                request.anchor?.let { anchor ->
+                    historyAnchorIndex(presentation.items, anchor)?.let { index ->
+                        listState.requestScrollToItem(index + latestHeaderCount, -anchor.offset)
+                    }
                 }
             }
             pending = null
         }
     }
-    TimelineHistoryLoadingUi(Modifier.nestedScroll(connection), busy || pending != null, localFailure, showHeader, load)
+    TimelineHistoryLoadingUi(
+        modifier = Modifier.nestedScroll(connection),
+        busy = busy || pending != null,
+        error = localFailure,
+        showHeader = showHeader,
+        reachedStart = reachedStart,
+        load = load,
+    )
 }
 
 private suspend fun awaitHistoryPresentation(stage: String, wait: suspend () -> Unit) {

@@ -9,6 +9,10 @@ GitHub：[qweznm23/xdd-remodex](https://github.com/qweznm23/xdd-remodex)，公�
 
 源码提供可选的 `remodex-ai-tools` MCP 入口，配套暴露项目列表、指定主机和现有目录的独立创建与启动、分叉、发送、状态查询和停止。默认继承调用者明确可核对的模型；独立创建不带旧聊天历史、不创建 worktree、不回落到本机目录。支持本机 Unix 控制套接字和 SSH 远端主机。配置与验收见 [AI 会话工具说明](docs/ai-session-tools.md)。此入口需单独注册给 AI 客户端，不能修改或替换 Codex 内置工具的定义。
 
+## 可选 Antigravity 接入
+
+源码包含基于官方 `agy acp` 的适配器。沿用同一 Bridge、配对和聊天列表，新建聊天可选择 Antigravity，账号页单独展示其额度。服务端可同步本机已有 CLI／桌面会话及历史，兼容 fix186 手机客户端。配置、已验证能力和限制见 [Antigravity 接入说明](docs/antigravity-integration.md)。此功能尚未发布到上文／下文所列历史 GitHub Release。
+
 ## 首次安装
 
 手机和电脑分别安装一个文件，最新发布包含服务端和 Android 客户端 fix174，两个文件都可从[fix174 发布页](https://github.com/qweznm23/xdd-remodex/releases/tag/v0.1.7-ws-fix174)下载。

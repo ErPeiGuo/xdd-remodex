@@ -53,12 +53,18 @@ internal suspend fun CodexService.refreshThreadsInternal(
             if (thread.id in locallyArchived && thread.syncState == CodexThreadSyncState.live)
                 setScopedLocallyArchivedThreadId(thread.id, false)
         }
+        val previousById = _threads.value.associateBy { it.id }
         val serverThreads = fetched.map { incoming -> applyAuthoritativeProjectPathToServerThread(incoming) }
+        val activeThreadCatchUp = mutableSetOf<String>()
         synchronized(runningTurnStateLock) {
             for (thread in serverThreads) {
                 if (thread.syncState != CodexThreadSyncState.live || !threadStatusRefreshGuard.accepts(statusSnapshot, thread.id)) continue
                 when (thread.runtimeStatus) {
-                    com.remodex.mobile.core.model.ThreadRuntimeStatus.Active -> noteProtectedRunningFallback(thread.id, true)
+                    com.remodex.mobile.core.model.ThreadRuntimeStatus.Active -> {
+                        if (thread.id !in _runningTurnIdByThread.value) {
+                            noteProtectedRunningFallback(thread.id, true)
+                        }
+                    }
                     com.remodex.mobile.core.model.ThreadRuntimeStatus.Idle,
                     com.remodex.mobile.core.model.ThreadRuntimeStatus.SystemError -> {
                         // An outgoing turn/start may not have reached the server yet.
@@ -69,8 +75,25 @@ internal suspend fun CodexService.refreshThreadsInternal(
                             noteTurnFinished(thread.id)
                         }
                     }
+                    com.remodex.mobile.core.model.ThreadRuntimeStatus.NotLoaded -> {
+                        if (thread.id.startsWith("antigravity:")) noteProtectedRunningFallback(thread.id, false)
+                    }
                     else -> Unit
                 }
+            }
+        }
+        val activeId = _activeThreadId.value
+        for (thread in serverThreads) {
+            val prev = previousById[thread.id] ?: continue
+            val advancedUpdatedAt = thread.updatedAt != null && (prev.updatedAt == null || thread.updatedAt.isAfter(prev.updatedAt))
+            val statusChanged = prev.runtimeStatus != thread.runtimeStatus
+            if (!advancedUpdatedAt && !statusChanged) continue
+            if (thread.id != activeId) {
+                hydratedThreadIds.remove(thread.id)
+            } else if (thread.id.startsWith("antigravity:") &&
+                thread.runtimeStatus != com.remodex.mobile.core.model.ThreadRuntimeStatus.Active &&
+                (advancedUpdatedAt || prev.runtimeStatus == com.remodex.mobile.core.model.ThreadRuntimeStatus.Active)) {
+                activeThreadCatchUp.add(thread.id)
             }
         }
         val preserveLocalThreadIds =
@@ -90,6 +113,9 @@ internal suspend fun CodexService.refreshThreadsInternal(
         publishThreads(merged)
         catalogVerifier.checkMissing(this, observedMissing)
         sidebarSnapshot?.let { codexSidebar.apply(sidebarRequest, it) }
+        for (tid in activeThreadCatchUp) {
+            scheduleAuthoritativeAntigravityCatchUp(tid)
+        }
 
     } finally {
         codexSidebar.finish(sidebarRequest)

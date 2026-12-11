@@ -21,6 +21,27 @@ import kotlinx.coroutines.test.runTest
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class IncomingEventRouterServerRequestTest {
+    @Test fun antigravityApprovalHonorsAutoApproveAndAcceptForSession() = runTest {
+        val autoResponse = CompletableDeferred<RPCMessage>()
+        newRouter(shouldAutoApproveRequests = { true }, onApprovalRequest = { _, _ -> error("should auto-approve") })
+            .dispatchServerRequest("item/commandExecution/requestApproval", JSONValue.Str("agy-auto"),
+                JSONValue.Obj(mapOf("threadId" to JSONValue.Str("antigravity:session"),
+                    "command" to JSONValue.Str("printf test")))) { autoResponse.complete(it) }
+        assertEquals(JSONValue.Obj(mapOf("decision" to JSONValue.Str("accept"))), autoResponse.await().result)
+
+        val pending = CompletableDeferred<Pair<PendingApprovalRequest, (PendingApprovalDecision) -> Unit>>()
+        val manualResponse = CompletableDeferred<RPCMessage>()
+        newRouter(shouldAutoApproveRequests = { false }, onApprovalRequest = { r, reply -> pending.complete(r to reply) })
+            .dispatchServerRequest("item/commandExecution/requestApproval", JSONValue.Str("agy-manual"),
+                JSONValue.Obj(mapOf("threadId" to JSONValue.Str("antigravity:session"),
+                    "command" to JSONValue.Str("printf test")))) { manualResponse.complete(it) }
+        val (request, reply) = pending.await()
+        assertEquals("antigravity:session", request.threadId)
+        assertEquals(false, manualResponse.isCompleted)
+        reply(PendingApprovalDecision.AcceptForSession)
+        assertEquals(JSONValue.Obj(mapOf("decision" to JSONValue.Str("acceptForSession"))), manualResponse.await().result)
+    }
+
     @Test fun permissionRequestsReturnOnlyTheTurnGrantFromThisRequest() = runTest {
         val rights = JSONValue.Obj(mapOf("network" to JSONValue.Obj(mapOf("enabled" to JSONValue.Bool(true)))))
         for ((decision, automatic) in listOf(PendingApprovalDecision.Accept to false,

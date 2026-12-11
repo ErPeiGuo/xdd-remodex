@@ -42,6 +42,7 @@ internal fun reasoningOrSpeedCompactCaption(runtimeControls: TurnComposerRuntime
     }.trim()
 
 internal fun unifiedModelRuntimeChipLabel(runtimeControls: TurnComposerRuntimeControlsState): String {
+    if (runtimeControls.model.selected.id.startsWith("antigravity/")) return runtimeControls.model.selected.label
     val m = compactModelStickerForUnifiedChip(runtimeControls.model.selected)
     val r = reasoningOrSpeedCompactCaption(runtimeControls)
     return if (r.isBlank()) m else "$m $r"
@@ -66,7 +67,7 @@ internal fun UnifiedComposerModelRuntimeChip(
             keyboard?.hide()
             onOpenModelPicker()
         },
-        modifier = modifier.widthIn(max = 152.dp),
+        modifier = modifier.widthIn(max = 228.dp),
         shape = MaterialTheme.shapes.extraLarge,
         border = null,
         colors = AssistChipDefaults.assistChipColors(

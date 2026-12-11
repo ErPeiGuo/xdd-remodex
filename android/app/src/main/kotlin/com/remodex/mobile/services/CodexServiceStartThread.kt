@@ -39,12 +39,19 @@ internal suspend fun CodexService.createThreadInternal(
     val resolvedServiceTier =
         serviceTier?.trim()?.takeIf { it.isNotEmpty() }
             ?: _selectedServiceTier.value?.name
-    var includesServiceTier = shouldWireServiceTier(supportsServiceTier, resolvedServiceTier != null)
+    val isAntigravity = resolvedModel?.startsWith("antigravity/") == true
+    var includesServiceTier = !isAntigravity && shouldWireServiceTier(supportsServiceTier, resolvedServiceTier != null)
     var threadStartRpc: RPCMessage? = null
     while (true) {
         val params =
             buildMap {
                 resolvedModel?.let { put("model", JSONValue.Str(it)) }
+                if (isAntigravity) {
+                    put("runtimeProvider", JSONValue.Str("antigravity"))
+                    val access = _selectedAccessMode.value
+                    put("approvalPolicy", JSONValue.Str(access.approvalPolicyCandidates.first()))
+                    put("sandboxPolicy", runtimeSandboxPolicyObject(access))
+                }
                 normalizedCwd?.let { put("cwd", JSONValue.Str(it)) }
                 if (includesServiceTier) {
                     resolvedServiceTier?.let { put("serviceTier", JSONValue.Str(it)) }
@@ -53,7 +60,8 @@ internal suspend fun CodexService.createThreadInternal(
         val payload =
             if (params.isEmpty()) JSONValue.Obj(emptyMap()) else JSONValue.Obj(params)
         try {
-            threadStartRpc = sendRequestWithSandboxAndApprovalFallback("thread/start", payload)
+            threadStartRpc = if (isAntigravity) sendRequestImpl("thread/start", payload)
+                else sendRequestWithSandboxAndApprovalFallback("thread/start", payload)
             break
         } catch (e: Throwable) {
             if (includesServiceTier && shouldRetryTurnStartWithoutServiceTier(e)) {

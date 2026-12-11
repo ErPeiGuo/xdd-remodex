@@ -36,17 +36,19 @@ internal suspend fun loadOlderHistoryUntilVisibleProgress(
     pagination: () -> ThreadHistoryPaginationState?,
     loadPage: suspend () -> Unit,
     timeoutMillis: Long = 45_000,
+    minVisibleMessages: Int = 1,
 ) {
     val revision = pagination()?.initialLoadRevision
     val visited = mutableSetOf<JSONValue>()
     var pages = 0
+    val targetVisible = minVisibleMessages.coerceAtLeast(1)
     val completed = withTimeoutOrNull(timeoutMillis) {
         while (pages < 4) {
             val state = pagination()
             if (state?.initialLoadRevision != revision) throw CancellationException("Older history load superseded by refresh")
             val rows = messages()
             val boundary = olderHistoryBoundary(rows, beforeMessageId)
-            if (olderConversationIndex(rows, boundary) != null && state?.recentGapCursor == null) break
+            if (countOlderVisibleConversationMessages(rows, boundary) >= targetVisible && state?.recentGapCursor == null) break
             if (state?.canLoadOlder != true) break
             val cursor = state.recentGapCursor ?: state.olderCursor
             if (!state.requiresHistoryReload && (cursor == null || !visited.add(cursor))) throw IllegalStateException("History load completed without cursor progress stage=older-history-progress pages=$pages")
@@ -64,23 +66,70 @@ internal fun olderHistoryBoundary(rows: List<CodexMessage>, beforeMessageId: Str
             ?: throw CancellationException("Older history viewport anchor was replaced")
     } ?: rows.size
 
-private fun olderConversationIndex(rows: List<CodexMessage>, boundary: Int): Int? {
-    if (boundary == 0) return null
+internal fun countOlderVisibleConversationMessages(rows: List<CodexMessage>, boundary: Int): Int =
+    olderVisibleConversationIndicesDesc(rows, boundary).size
+
+private fun olderConversationIndex(rows: List<CodexMessage>, boundary: Int): Int? =
+    olderVisibleConversationIndicesDesc(rows, boundary).firstOrNull()
+
+private fun olderVisibleConversationIndicesDesc(rows: List<CodexMessage>, boundary: Int): List<Int> {
+    if (boundary <= 0 || rows.isEmpty()) return emptyList()
+    val cappedBoundary = boundary.coerceAtMost(rows.size)
     val laterAssistantTurns = mutableSetOf<String>()
+    val indices = mutableListOf<Int>()
     for (index in rows.lastIndex downTo 0) {
         val row = rows[index]
         val assistantTurn = row.turnId?.takeIf {
             it.isNotBlank() && row.role == CodexMessageRole.assistant && row.kind == CodexMessageKind.chat
         }
-        // The timeline folds earlier assistant commentary into the same turn's work card.
-        val folded = assistantTurn != null && !laterAssistantTurns.add(assistantTurn) &&
+        // Codex folds earlier assistant commentary into the same turn's work card,
+        // whereas Antigravity keeps every assistant chat reply directly visible.
+        val folded = assistantTurn != null && !row.threadId.startsWith("antigravity:") &&
+            !laterAssistantTurns.add(assistantTurn) &&
             row.attachments.isEmpty() && row.structuredUserInputRequest == null && !row.text.contains("![")
-        if (index < boundary && !folded && row.hasConversationContent()) return index
+        if (index < cappedBoundary && !folded && row.hasConversationContent()) indices += index
     }
-    return null
+    return indices
 }
 
-internal fun olderHistoryRevealStart(rows: List<CodexMessage>, boundary: Int): Int {
-    val batchStart = (boundary - 80).coerceAtLeast(0)
+internal fun olderHistoryRevealStart(
+    rows: List<CodexMessage>,
+    boundary: Int,
+    maxBatch: Int = 80,
+): Int {
+    val batchStart = (boundary - maxBatch.coerceAtLeast(1)).coerceAtLeast(0)
     return olderConversationIndex(rows, boundary)?.let { minOf(batchStart, it) } ?: batchStart
+}
+
+internal fun antigravityOlderHistoryRevealStart(
+    rows: List<CodexMessage>,
+    boundary: Int,
+    targetVisibleMessages: Int = 6,
+    maxRawMessages: Int = 180,
+): Int {
+    val cappedBoundary = boundary.coerceIn(0, rows.size)
+    if (cappedBoundary == 0) return 0
+    val minStart = (cappedBoundary - maxRawMessages.coerceAtLeast(1)).coerceAtLeast(0)
+    val visibleIndices = olderVisibleConversationIndicesDesc(rows, cappedBoundary)
+    if (visibleIndices.isEmpty()) return minStart
+    val withinBudget = visibleIndices.filter { it >= minStart }
+    val targetIndex = if (withinBudget.isNotEmpty()) {
+        withinBudget[(targetVisibleMessages.coerceAtLeast(1) - 1).coerceAtMost(withinBudget.lastIndex)]
+    } else {
+        visibleIndices.first()
+    }
+    return alignAntigravityTurnStart(
+        rows = rows,
+        index = targetIndex,
+        minStart = if (targetIndex < minStart) targetIndex else minStart,
+    )
+}
+
+private fun alignAntigravityTurnStart(rows: List<CodexMessage>, index: Int, minStart: Int): Int {
+    val turnId = rows[index].turnId?.takeIf { it.isNotBlank() } ?: return index
+    var cursor = index
+    while (cursor > minStart && rows[cursor - 1].turnId == turnId) {
+        cursor--
+    }
+    return cursor
 }
