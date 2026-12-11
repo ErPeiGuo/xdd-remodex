@@ -353,7 +353,6 @@ class AntigravityHistoryCatchUpTest {
         service.setReplayTestField("sourceReplacements", ConcurrentHashMap<String, Long>())
         service.setReplayTestField("historyReversions", ConcurrentHashMap<String, Set<String>>())
         service.setReplayTestField("authoritativeProjectPathByThreadId", ConcurrentHashMap<String, String>())
-        service.setReplayTestField("persistedThreadRenameById", ConcurrentHashMap<String, String>())
         service.setReplayTestField("codexSidebar", CodexSidebarController())
         val messageTimeline = MessageTimelineStore()
         service.setReplayTestField("messageTimelineStore", messageTimeline)

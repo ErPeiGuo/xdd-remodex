@@ -446,11 +446,6 @@ class CodexService(
      */
     internal val authoritativeProjectPathByThreadId = ConcurrentHashMap<String, String>()
 
-    internal val persistedThreadRenameById =
-        ConcurrentHashMap<String, String>().also {
-            it.putAll(sessionPersistence.loadThreadRenames())
-        }
-
     /** First Codex managed worktree path associated with a thread for handoff heuristics. */
     internal val associatedManagedWorktreePathByThreadId =
         ConcurrentHashMap<String, String>().also {
@@ -590,8 +585,7 @@ class CodexService(
             onRateLimitsUpdated = { params -> handleRateLimitsUpdatedParams(params) },
             onThreadContextUsageLive = { tid, usage -> applyLiveContextWindowUsage(tid, usage) },
             resolveAmbiguousUsageThreadId = { resolveFallbackSingleThreadForUsage() },
-            remapThreadFromServer = { t -> applyPersistedThreadRename(applyAuthoritativeProjectPathToServerThread(t)) },
-            persistedThreadRename = { tid -> persistedThreadRename(tid) },
+            remapThreadFromServer = { t -> applyAuthoritativeProjectPathToServerThread(t) },
             onRunCompletionAttention = { th, turn, kind -> notifyRunCompletionAttention(th, turn, kind) },
             onGitStackedActionProgress = { event ->
                 _gitStackedActionProgress.tryEmit(event)

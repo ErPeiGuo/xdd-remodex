@@ -12,7 +12,6 @@ internal suspend fun CodexService.handleMissingThread(threadId: String) {
     _protectedRunningFallbackThreadIds.value = _protectedRunningFallbackThreadIds.value - tid
     _runningTurnIdByThread.value = _runningTurnIdByThread.value - tid
     messageTimelineStore.removeThreadMessages(tid)
-    sessionPersistence.removeThreadRename(tid)
     hydratedThreadIds.remove(tid)
     loadingHistory.remove(tid)
     _threadHistoryPaginationByThread.value = _threadHistoryPaginationByThread.value - tid

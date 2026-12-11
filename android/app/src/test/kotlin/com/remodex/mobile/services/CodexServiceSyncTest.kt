@@ -21,7 +21,6 @@ class CodexServiceSyncTest {
                 fetched = listOf(fetchedThread),
                 previous = listOf(localNewThread),
                 preserveLocalThreadIds = setOf("thread-new"),
-                persistedRename = { null },
             )
 
         assertEquals(setOf("thread-old", "thread-new"), merged.map { it.id }.toSet())
@@ -38,7 +37,6 @@ class CodexServiceSyncTest {
                 fetched = listOf(fetchedThread),
                 previous = listOf(localNewThread),
                 preserveLocalThreadIds = emptySet(),
-                persistedRename = { null },
             )
 
         assertEquals(listOf("thread-old"), merged.map { it.id })
@@ -59,7 +57,6 @@ class CodexServiceSyncTest {
                 fetched = listOf(fetchedThread),
                 previous = listOf(archivedThread),
                 preserveLocalThreadIds = setOf("thread-new"),
-                persistedRename = { null },
             )
 
         assertEquals(listOf("thread-old"), merged.map { it.id })

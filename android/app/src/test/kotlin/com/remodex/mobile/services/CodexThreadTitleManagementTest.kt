@@ -6,6 +6,10 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.test.assertFailsWith
+import kotlin.test.assertSame
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.test.runTest
 
 class CodexThreadTitleManagementTest {
     @Test
@@ -22,7 +26,6 @@ class CodexThreadTitleManagementTest {
                 hasAttachments = true,
                 thread = CodexThread(id = "thread-1", title = "Conversation"),
                 hasExistingUserChatMessage = false,
-                persistedName = null,
             )
 
         assertEquals("Image request", seed)
@@ -36,7 +39,6 @@ class CodexThreadTitleManagementTest {
                 hasAttachments = false,
                 thread = CodexThread(id = "thread-1", title = "Conversation"),
                 hasExistingUserChatMessage = true,
-                persistedName = null,
             )
 
         assertNull(seed)
@@ -50,12 +52,10 @@ class CodexThreadTitleManagementTest {
                 threadId = "thread-1",
                 title = "Fix broken login flow",
                 allowedCurrentTitles = setOf("Conversation", "Fix broken login flow"),
-                persistedName = null,
             )
 
         assertTrue(result.applied)
         assertEquals("Fix broken login flow", result.threads.single().displayTitle)
-        assertEquals("Fix broken login flow", result.persistedName)
     }
 
     @Test
@@ -66,7 +66,6 @@ class CodexThreadTitleManagementTest {
                 threadId = "thread-1",
                 title = "Login flow fix",
                 allowedCurrentTitles = setOf("Conversation", "Fix broken login flow"),
-                persistedName = "Fix broken login flow",
             )
 
         assertTrue(result.applied)
@@ -81,36 +80,79 @@ class CodexThreadTitleManagementTest {
                 threadId = "thread-1",
                 title = "Generated title",
                 allowedCurrentTitles = setOf("Conversation", "Fix broken login flow"),
-                persistedName = "Manual Rename",
             )
 
         assertFalse(result.applied)
         assertEquals("Manual Rename", result.threads.single().displayTitle)
-        assertNull(result.persistedName)
     }
 
     @Test
-    fun mergeThreadListWithPersistedRenames_appliesLocalRenameOverServerFallback() {
-        val merged =
-            mergeThreadListWithPersistedRenames(
-                fetched = listOf(CodexThread(id = "thread-1", title = "Conversation")),
-                previous = listOf(CodexThread(id = "thread-1", title = "Phone Rename", name = "Phone Rename")),
-                persistedRename = { tid -> if (tid == "thread-1") "Phone Rename" else null },
-            )
-
-        assertEquals("Phone Rename", merged.single().displayTitle)
-        assertEquals("Phone Rename", merged.single().name)
+    fun rejectedPhoneRenameLeavesCachedServerNameUntouched() = runTest {
+        // Same RPC test seam as MissingSendTargetTest, without a real account or Android Keystore.
+        val type = Class.forName("sun.misc.Unsafe")
+        val unsafe = type.getDeclaredField("theUnsafe").apply { isAccessible = true }.get(null)
+        val service = type.getMethod("allocateInstance", Class::class.java)
+            .invoke(unsafe, CodexService::class.java) as CodexService
+        val rows = MutableStateFlow(listOf(CodexThread(id = "t", name = "Desktop")))
+        service.setReplayTestField("_threads", rows)
+        val failure = java.io.IOException("rename rejected")
+        service.testRpcRequestHandler = { method, params ->
+            assertEquals("thread/name/set", method)
+            assertEquals("Phone", params?.objectValue?.get("name")?.stringValue)
+            assertEquals("Desktop", rows.value.single().name)
+            throw failure
+        }
+        assertSame(failure, assertFailsWith<java.io.IOException> { service.renameThreadInternal("t", " Phone ") })
+        assertEquals("Desktop", rows.value.single().name)
     }
 
     @Test
-    fun mergeThreadListWithPersistedRenames_preservesServerTitleWithoutLocalRename() {
-        val merged =
-            mergeThreadListWithPersistedRenames(
-                fetched = listOf(CodexThread(id = "thread-1", title = "Server Rename", name = "Server Rename")),
-                previous = emptyList(),
-                persistedRename = { null },
-            )
+    fun listAfterResumeKeepsDesktopRename() {
+        val cached = CodexThread(id = "t", name = "Old", title = "Old")
+        val server = CodexThread(id = "t", name = "Desktop")
+        val fromList = mergeFetchedThreadsPreservingLocalRows(listOf(server), listOf(cached), emptySet())
+        assertEquals("Desktop", fromList.single().displayTitle)
+        var rows = listOf(cached)
+        repeat(3) {
+            rows = upsertThreadRow(rows, server)
+            assertEquals("Desktop", rows.single().displayTitle)
+            rows = mergeFetchedThreadsPreservingLocalRows(listOf(server), rows, setOf("t"))
+            assertEquals("Desktop", rows.single().displayTitle)
+        }
+    }
 
-        assertEquals("Server Rename", merged.single().displayTitle)
+    @Test
+    fun listAndDetailsAcceptServerTitleWithoutName() {
+        val previous = listOf(CodexThread(id = "t", title = "Phone", name = "Phone"))
+        val incoming = CodexThread(id = "t", title = "Desktop")
+        assertEquals("Desktop", upsertThreadRow(previous, incoming).single().displayTitle)
+        assertEquals("Desktop", mergeFetchedThreadsPreservingLocalRows(
+            listOf(incoming), previous, emptySet(),
+        ).single().displayTitle)
+    }
+
+    @Test
+    fun listKeepsNameForIncompleteRowsOnly() {
+        val previous = listOf(CodexThread(id = "t", name = "Phone"))
+        for (title in listOf(null, "Conversation", "New Thread")) {
+            val row = CodexThread(id = "t", title = title)
+            assertEquals("Phone", mergeFetchedThreadsPreservingLocalRows(
+                listOf(row), previous, emptySet(),
+            ).single().displayTitle)
+        }
+    }
+
+    @Test
+    fun delayedListCannotUndoRenameButNextListCanUpdateIt() {
+        val old = listOf(CodexThread(id = "t", name = "Old"))
+        val renamed = listOf(CodexThread(id = "t", name = "Desktop"))
+        val refreshed = mergeFetchedThreadsPreservingLocalRows(
+            old, renamed, emptySet(), beforeFetch = old,
+        )
+        assertEquals("Desktop", refreshed.single().displayTitle)
+        val latest = listOf(CodexThread(id = "t", name = "Updated again"))
+        assertEquals("Updated again", mergeFetchedThreadsPreservingLocalRows(
+            latest, refreshed, emptySet(),
+        ).single().displayTitle)
     }
 }

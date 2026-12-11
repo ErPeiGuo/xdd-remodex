@@ -325,7 +325,9 @@ data class CodexThread(
     fun withMissingDisplayFieldsFrom(existing: CodexThread): CodexThread =
         copy(
             title = title ?: existing.title,
-            name = name ?: existing.name,
+            // An old explicit name takes precedence over title in displayTitle.
+            // Carry it forward only if this response contains no usable title.
+            name = name ?: existing.name?.takeIf { title.isNullOrBlank() || isGenericPlaceholderTitle(title) },
             preview = preview ?: existing.preview,
             createdAt = createdAt ?: existing.createdAt,
             updatedAt = updatedAt ?: existing.updatedAt,

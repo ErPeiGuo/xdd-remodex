@@ -182,7 +182,6 @@ internal fun CodexService.saveMacScopedLocalState(macDeviceId: String?) {
     val device = resolvedMacScopedPersistenceDeviceId() ?: macDeviceId ?: return
     store.saveCachedThreads(device, _threads.value)
     store.saveLastActiveThreadId(device, _activeThreadId.value)
-    store.saveThreadRenames(device, persistedThreadRenameById.toMap())
     store.saveAssociatedManagedWorktreePaths(device, associatedManagedWorktreePathByThreadId.toMap())
     store.saveLocallyDeletedThreadIds(device, loadScopedLocallyDeletedThreadIds())
     store.saveLocallyArchivedThreadIds(device, loadScopedLocallyArchivedThreadIds())
@@ -205,8 +204,6 @@ internal fun CodexService.loadMacScopedLocalState(macDeviceId: String?) {
     try {
         _threads.value = store.loadCachedThreads(device)
         _activeThreadId.value = store.loadLastActiveThreadId(device)
-        persistedThreadRenameById.clear()
-        persistedThreadRenameById.putAll(store.loadThreadRenames(device))
         associatedManagedWorktreePathByThreadId.clear()
         associatedManagedWorktreePathByThreadId.putAll(store.loadAssociatedManagedWorktreePaths(device))
     } finally {
@@ -243,7 +240,6 @@ internal suspend fun CodexService.clearInMemoryMacScopedState() {
         _threads.value = emptyList()
         _activeThreadId.value = null
         syncActiveThreadRuntimeSelection()
-        persistedThreadRenameById.clear()
         associatedManagedWorktreePathByThreadId.clear()
         synchronized(runningTurnStateLock) {
             _runningTurnIdByThread.value = emptyMap()
